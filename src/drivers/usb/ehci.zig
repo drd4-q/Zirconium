@@ -1,3 +1,5 @@
+const PORT_CHANGE_BITS: u32 = (1 << 5) | (1 << 3) | (1 << 1);
+
 const std = @import("std");
 const root = @import("root");
 const serial = root.serial;
@@ -294,82 +296,108 @@ pub const EhciController = struct {
         self.dma_pool.deinit();
     }
 
+    pub fn pauseSchedule(self: *EhciController) ?u32 {
+        const command = readMmio32(self.op_regs);
+        writeMmio32(self.op_regs, command & ~@as(u32, 1 << 4));
+        for (0..10) |_| {
+            if ((readMmio32(self.op_regs + 4) & (1 << 14)) == 0) return command;
+            spinDelayMs(1);
+        }
+        self.resumeSchedule(command);
+        return null;
+    }
+
+    pub fn resumeSchedule(self: *EhciController, command: u32) void {
+        writeMmio32(self.op_regs, command);
+    }
+
+    pub fn samplePort(self: *EhciController, p: u8) ?struct { connected: bool, changed: bool } {
+        const reg = self.op_regs + 0x44 + (@as(usize, p) * 4);
+        const status = readMmio32(reg);
+        if (status == ~@as(u32, 0)) return null;
+        const changed = (status & 2) != 0;
+        const changes = status & PORT_CHANGE_BITS;
+        if (changes != 0) writeMmio32(reg, (status & ~@as(u32, PORT_CHANGE_BITS)) | changes);
+        return .{ .connected = (status & 1) != 0 and (status & (1 << 13)) == 0, .changed = changed };
+    }
+
     pub fn checkPorts(self: *EhciController) void {
-        var p: u8 = 0;
-        while (p < self.num_ports) : (p += 1) {
-            const port_reg = self.op_regs + 0x44 + (@as(usize, p) * 4);
-            var status = readMmio32(port_reg);
-            if ((status & (1 << 12)) == 0) {
-                writeMmio32(port_reg, (status & ~@as(u32, 1 << 2)) | (1 << 12));
-                spinDelayMs(2);
-                status = readMmio32(port_reg);
+        for (0..self.num_ports) |p| self.checkPort(@intCast(p));
+    }
+
+    pub fn checkPort(self: *EhciController, p: u8) void {
+        const port_reg = self.op_regs + 0x44 + (@as(usize, p) * 4);
+        var status = readMmio32(port_reg);
+        if ((status & (1 << 12)) == 0) {
+            writeMmio32(port_reg, (status & ~@as(u32, PORT_CHANGE_BITS | (1 << 2))) | (1 << 12));
+            spinDelayMs(2);
+            status = readMmio32(port_reg);
+        }
+
+        const connected = (status & 0x01) != 0 and (status & (1 << 13)) == 0;
+
+        if (connected) {
+            // Clear connect status change (RW1C bit 1)
+            if ((status & 0x02) != 0) {
+                writeMmio32(port_reg, (status & ~@as(u32, PORT_CHANGE_BITS)) | 2);
             }
 
-            const connected = (status & 0x01) != 0;
-
-            if (connected) {
-                // Clear connect status change (RW1C bit 1)
-                if ((status & 0x02) != 0) {
-                    writeMmio32(port_reg, status);
-                }
-
-                // Check LineStatus (bits 11:10)
-                const line_status = (status >> 10) & 0x03;
-                if (line_status == 0x01 and self.num_companions > 0) {
-                    // Low-Speed device on EHCI -> release port to companion (Port Owner bit 13)
-                    writeMmio32(port_reg, (status & ~@as(u32, 1 << 2)) | (1 << 13));
-                    self.ports[p] = .{
-                        .port = p + 1,
-                        .connected = false,
-                        .enabled = false,
-                        .powered = (readMmio32(port_reg) & (1 << 12)) != 0,
-                        .speed = "Low-Speed (1.5 Mbps)",
-                        .device_desc = "Routed to Companion Controller",
-                    };
-                    continue;
-                }
-
-                // High-Speed / Full-Speed Reset: assert PR (bit 8) for 50ms, then deassert
-                writeMmio32(port_reg, (status & ~@as(u32, 1 << 2)) | (1 << 8));
-                spinDelayMs(50);
-                writeMmio32(port_reg, readMmio32(port_reg) & ~@as(u32, 1 << 8));
-                spinDelayMs(20);
-
-                status = readMmio32(port_reg);
-                const enabled = (status & 0x04) != 0;
-
-                if (!enabled and self.num_companions > 0) {
-                    // Full-Speed device on EHCI -> release port to companion
-                    writeMmio32(port_reg, (status & ~@as(u32, 1 << 2)) | (1 << 13));
-                    self.ports[p] = .{
-                        .port = p + 1,
-                        .connected = false,
-                        .enabled = false,
-                        .powered = (readMmio32(port_reg) & (1 << 12)) != 0,
-                        .speed = "Full-Speed (12 Mbps)",
-                        .device_desc = "Routed to Companion Controller",
-                    };
-                    continue;
-                }
-
-                self.ports[p] = .{
-                    .port = p + 1,
-                    .connected = true,
-                    .enabled = enabled,
-                    .powered = (status & (1 << 12)) != 0,
-                    .speed = "High-Speed (480 Mbps)",
-                    .device_desc = "USB 2.0 High-Speed Device",
-                };
-            } else {
+            // Check LineStatus (bits 11:10)
+            const line_status = (status >> 10) & 0x03;
+            if (line_status == 0x01 and self.num_companions > 0) {
+                // Low-Speed device on EHCI -> release port to companion (Port Owner bit 13)
+                writeMmio32(port_reg, (status & ~@as(u32, PORT_CHANGE_BITS | (1 << 2))) | (1 << 13));
                 self.ports[p] = .{
                     .port = p + 1,
                     .connected = false,
                     .enabled = false,
-                    .powered = (status & (1 << 12)) != 0,
-                    .speed = "High-Speed (480 Mbps)",
-                    .device_desc = "No device",
+                    .powered = (readMmio32(port_reg) & (1 << 12)) != 0,
+                    .speed = "Low-Speed (1.5 Mbps)",
+                    .device_desc = "Routed to Companion Controller",
                 };
+                return;
             }
+
+            // High-Speed / Full-Speed Reset: assert PR (bit 8) for 50ms, then deassert
+            writeMmio32(port_reg, (status & ~@as(u32, PORT_CHANGE_BITS | (1 << 2))) | (1 << 8));
+            spinDelayMs(50);
+            writeMmio32(port_reg, readMmio32(port_reg) & ~@as(u32, PORT_CHANGE_BITS | (1 << 8)));
+            spinDelayMs(20);
+
+            status = readMmio32(port_reg);
+            const enabled = (status & 0x04) != 0;
+
+            if (!enabled and self.num_companions > 0) {
+                // Full-Speed device on EHCI -> release port to companion
+                writeMmio32(port_reg, (status & ~@as(u32, PORT_CHANGE_BITS | (1 << 2))) | (1 << 13));
+                self.ports[p] = .{
+                    .port = p + 1,
+                    .connected = false,
+                    .enabled = false,
+                    .powered = (readMmio32(port_reg) & (1 << 12)) != 0,
+                    .speed = "Full-Speed (12 Mbps)",
+                    .device_desc = "Routed to Companion Controller",
+                };
+                return;
+            }
+
+            self.ports[p] = .{
+                .port = p + 1,
+                .connected = (status & 1) != 0,
+                .enabled = enabled,
+                .powered = (status & (1 << 12)) != 0,
+                .speed = "High-Speed (480 Mbps)",
+                .device_desc = "USB 2.0 High-Speed Device",
+            };
+        } else {
+            self.ports[p] = .{
+                .port = p + 1,
+                .connected = false,
+                .enabled = false,
+                .powered = (status & (1 << 12)) != 0,
+                .speed = "High-Speed (480 Mbps)",
+                .device_desc = "No device",
+            };
         }
     }
 
@@ -378,9 +406,9 @@ pub const EhciController = struct {
         const port_reg = self.op_regs + 0x44 + (@as(usize, port_idx) * 4);
         var status = readMmio32(port_reg);
 
-        writeMmio32(port_reg, (status & ~@as(u32, 1 << 2)) | (1 << 8));
+        writeMmio32(port_reg, (status & ~@as(u32, PORT_CHANGE_BITS | (1 << 2))) | (1 << 8));
         spinDelayMs(50);
-        writeMmio32(port_reg, readMmio32(port_reg) & ~@as(u32, 1 << 8));
+        writeMmio32(port_reg, readMmio32(port_reg) & ~@as(u32, PORT_CHANGE_BITS | (1 << 8)));
         spinDelayMs(20);
 
         status = readMmio32(port_reg);

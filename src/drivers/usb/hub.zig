@@ -93,12 +93,40 @@ pub const HubPortInfo = struct {
     speed: types.UsbSpeed,
 };
 
+const ControlTransfer = *const fn (u8, u8, *const types.UsbSetupPacket, ?[]const u8, ?[]u8) bool;
+
+pub fn readPort(addr: u8, maxp0: u8, transfer: ControlTransfer, p: u8) ?struct { status: u16, change: u16 } {
+    const request = makeGetPortStatusPacket(p);
+    var data: [4]u8 = @splat(0);
+    if (!transfer(addr, maxp0, &request, null, &data)) return null;
+    return .{
+        .status = std.mem.readInt(u16, data[0..2], .little),
+        .change = std.mem.readInt(u16, data[2..4], .little),
+    };
+}
+
+pub fn resetDownstreamPort(addr: u8, maxp0: u8, transfer: ControlTransfer, p: u8) ?HubPortInfo {
+    const reset = makeSetPortFeaturePacket(p, PORT_FEAT_RESET);
+    if (!transfer(addr, maxp0, &reset, null, null)) return null;
+    spinDelayMs(50);
+    const clear = makeClearPortFeaturePacket(p, PORT_FEAT_C_RESET);
+    if (!transfer(addr, maxp0, &clear, null, null)) return null;
+    spinDelayMs(20);
+    const status = readPort(addr, maxp0, transfer, p) orelse return null;
+    return .{
+        .port = p,
+        .connected = (status.status & 1) != 0,
+        .enabled = (status.status & 2) != 0,
+        .speed = if ((status.status & (1 << 9)) != 0) .low else if ((status.status & (1 << 10)) != 0) .high else .full,
+    };
+}
+
 /// Initialize a USB Hub: read hub descriptor, apply port power to all downstream ports,
 /// and wait for power stabilization.
 pub fn configureHubPorts(
     addr: u8,
     maxp0: u8,
-    ctrl_transfer_fn: *const fn (addr: u8, maxp0: u8, setup: *const types.UsbSetupPacket, dout: ?[]const u8, din: ?[]u8) bool,
+    ctrl_transfer_fn: ControlTransfer,
     out_ports: []HubPortInfo,
     out_num_ports: ?*u8,
     out_think_time: ?*u8,
@@ -153,76 +181,18 @@ pub fn configureHubPorts(
     var connected_count: usize = 0;
     p = 1;
     while (p <= num_ports and p <= out_ports.len) : (p += 1) {
-        var status_buf: [4]u8 = @splat(0);
-        const st_pkt = makeGetPortStatusPacket(p);
-        if (ctrl_transfer_fn(addr, maxp0, &st_pkt, null, &status_buf)) {
-            const port_status = @as(u16, status_buf[0]) | (@as(u16, status_buf[1]) << 8);
-            const change_status = @as(u16, status_buf[2]) | (@as(u16, status_buf[3]) << 8);
-            serial.serialWrite("[HUB] Port ");
-            serial.serialWriteDec(p);
-            serial.serialWrite(" status=0x");
-            serial.serialWriteHex(port_status);
-            serial.serialWrite(" change=0x");
-            serial.serialWriteHex(change_status);
-            serial.serialWrite("\n");
-            const connected = (port_status & 0x01) != 0;
-
-            if (connected) {
-                serial.serialWrite("[HUB] Port ");
-                serial.serialWriteDec(p);
-                serial.serialWrite(": device connected, issuing reset...\n");
-
-                // Reset downstream port
-                const rst_pkt = makeSetPortFeaturePacket(p, PORT_FEAT_RESET);
-                if (!ctrl_transfer_fn(addr, maxp0, &rst_pkt, null, null)) {
-                    serial.serialWrite("[HUB] Port ");
-                    serial.serialWriteDec(p);
-                    serial.serialWrite(": SET RESET failed\n");
-                }
-                spinDelayMs(50);
-
-                // Clear reset change
-                const clr_pkt = makeClearPortFeaturePacket(p, PORT_FEAT_C_RESET);
-                if (!ctrl_transfer_fn(addr, maxp0, &clr_pkt, null, null)) {
-                    serial.serialWrite("[HUB] Port ");
-                    serial.serialWriteDec(p);
-                    serial.serialWrite(": CLEAR RESET CHANGE failed\n");
-                }
-                spinDelayMs(20);
-
-                // Read speed after reset
-                if (ctrl_transfer_fn(addr, maxp0, &st_pkt, null, &status_buf)) {
-                    const st2 = @as(u16, status_buf[0]) | (@as(u16, status_buf[1]) << 8);
-                    const speed: types.UsbSpeed = if ((st2 & (1 << 9)) != 0)
-                        .low
-                    else if ((st2 & (1 << 10)) != 0)
-                        .high
-                    else
-                        .full;
-
-                    out_ports[connected_count] = .{
-                        .port = p,
-                        .connected = true,
-                        .enabled = (st2 & (1 << 1)) != 0,
-                        .speed = speed,
-                    };
-                    connected_count += 1;
-                    serial.serialWrite("[HUB] Port ");
-                    serial.serialWriteDec(p);
-                    serial.serialWrite(": post-reset status=0x");
-                    serial.serialWriteHex(st2);
-                    serial.serialWrite("\n");
-                } else {
-                    serial.serialWrite("[HUB] Port ");
-                    serial.serialWriteDec(p);
-                    serial.serialWrite(": post-reset GET STATUS failed\n");
-                }
-            }
-        } else {
-            serial.serialWrite("[HUB] Port ");
-            serial.serialWriteDec(p);
-            serial.serialWrite(": GET PORT STATUS failed\n");
+        const status = readPort(addr, maxp0, ctrl_transfer_fn, p) orelse continue;
+        if ((status.change & 1) != 0) {
+            const clear = makeClearPortFeaturePacket(p, PORT_FEAT_C_CONNECTION);
+            if (!ctrl_transfer_fn(addr, maxp0, &clear, null, null)) continue;
         }
+        if ((status.status & 1) == 0) continue;
+        serial.serialWrite("[HUB] Port ");
+        serial.serialWriteDec(p);
+        serial.serialWrite(": device connected, issuing reset...\n");
+        const info = resetDownstreamPort(addr, maxp0, ctrl_transfer_fn, p) orelse continue;
+        out_ports[connected_count] = info;
+        connected_count += 1;
     }
 
     return connected_count;

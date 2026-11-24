@@ -24,29 +24,20 @@ pub const RTL8192CU_PID: u16 = 0x8178;
 // ─── USB Vendor Control Request ──────────────────────────────────────
 const VENDOR_REQ_IN: u8 = 0xC0; // Device-to-Host, Vendor, Device
 const VENDOR_REQ_OUT: u8 = 0x40; // Host-to-Device, Vendor, Device
-const VENDOR_Rraq: u8 = 0x05; // Realtek vendor request code
+const VENDOR_REGISTER_REQUEST: u8 = 0x05; // Realtek vendor request code
 
 // ─── RTL8188EU Register Map (subset) ─────────────────────────────────
-const REG_MAC_ID: u32 = 0x0050;
-const REG_MACIDR1: u32 = 0x0051;
-const REG_MACIDR2: u32 = 0x0052;
-const REG_MACIDR3: u32 = 0x0053;
-const REG_MACIDR4: u32 = 0x0054;
-const REG_MACIDR5: u32 = 0x0055;
-const REG_MACIDR6: u32 = 0x0056;
-
-const REG_CR: u32 = 0x0100; // MAC Configuration Register
-const REG_IMR: u32 = 0x0114; // Interrupt Mask Register
-const REG_ISR: u32 = 0x0116; // Interrupt Status Register
-const REG_RCR: u32 = 0x0608; // Receive Configuration Register
-const REG_TCR: u32 = 0x0604; // Transmit Configuration Register
-const REG_ANSWER_ATIM: u32 = 0x062E; // ATIM Window
-
-const REG_BSSID: u32 = 0x0620; // BSSID (AP MAC) register
-const REG_SSID: u32 = 0x0628; // SSID register (32 bytes)
-
-const REG_RFstackpath: u32 = 0x06A0; // RF path setting
-const REG_AFE_PWR: u32 = 0x06CC; // AFE power control
+const REG_MAC_ID: u32 = 0x0610;
+const REG_CR: u32 = 0x0100;
+const REG_HIMR_8188E: u32 = 0x00B0;
+const REG_HISR_8188E: u32 = 0x00B4;
+const REG_HIMRE_8188E: u32 = 0x00B8;
+const REG_HISRE_8188E: u32 = 0x00BC;
+const REG_HIMR_8192C: u32 = 0x0120;
+const REG_HISR_8192C: u32 = 0x0124;
+const REG_RCR: u32 = 0x0608;
+const REG_TCR: u32 = 0x0604;
+const REG_BSSID: u32 = 0x0618;
 
 // ─── RTL8188EU TX/RX Descriptor Sizes ────────────────────────────────
 const RTL_TX_DESC_SIZE: usize = 40; // TX descriptor prepended to each frame
@@ -120,53 +111,42 @@ fn usbControlTransfer(
 
 // ─── Register Access ─────────────────────────────────────────────────
 
+fn readRegister(comptime T: type, reg: u32) T {
+    const dev = usb_device orelse return 0;
+    var bytes: [@sizeOf(T)]u8 = @splat(0);
+    if (!usbControlTransfer(dev, VENDOR_REQ_IN, VENDOR_REGISTER_REQUEST, @intCast(reg), 0, &bytes)) return 0;
+    return std.mem.readInt(T, &bytes, .little);
+}
+
+fn writeRegister(comptime T: type, reg: u32, val: T) void {
+    const dev = usb_device orelse return;
+    var bytes: [@sizeOf(T)]u8 = undefined;
+    std.mem.writeInt(T, &bytes, val, .little);
+    _ = usbControlTransfer(dev, VENDOR_REQ_OUT, VENDOR_REGISTER_REQUEST, @intCast(reg), 0, &bytes);
+}
+
 pub fn readReg32(reg: u32) u32 {
-    if (usb_device == null) return 0;
-    var buf: [4]u8 = undefined;
-    const val = @as(u32, @intCast(@as(u64, reg) | 0x80000000)); // read flag
-    if (!usbControlTransfer(
-        usb_device.?,
-        VENDOR_REQ_IN,
-        VENDOR_Rraq,
-        @intCast(val & 0xFFFF),
-        @intCast((val >> 16) & 0xFFFF),
-        &buf,
-    )) return 0;
-    return @as(u32, buf[0]) | (@as(u32, buf[1]) << 8) | (@as(u32, buf[2]) << 16) | (@as(u32, buf[3]) << 24);
+    return readRegister(u32, reg);
 }
 
 pub fn writeReg32(reg: u32, val: u32) void {
-    if (usb_device == null) return;
-    var buf: [4]u8 = undefined;
-    buf[0] = @intCast(val & 0xFF);
-    buf[1] = @intCast((val >> 8) & 0xFF);
-    buf[2] = @intCast((val >> 16) & 0xFF);
-    buf[3] = @intCast((val >> 24) & 0xFF);
-    const reg_val = @as(u32, @intCast(@as(u64, reg) & 0x7FFFFFFF)); // write flag (bit31=0)
-    _ = usbControlTransfer(
-        usb_device.?,
-        VENDOR_REQ_OUT,
-        VENDOR_Rraq,
-        @intCast(reg_val & 0xFFFF),
-        @intCast((reg_val >> 16) & 0xFFFF),
-        &buf,
-    );
+    writeRegister(u32, reg, val);
 }
 
 pub fn readReg16(reg: u32) u16 {
-    return @intCast(readReg32(reg) & 0xFFFF);
+    return readRegister(u16, reg);
 }
 
 pub fn writeReg16(reg: u32, val: u16) void {
-    writeReg32(reg, @intCast(val));
+    writeRegister(u16, reg, val);
 }
 
 pub fn readReg8(reg: u32) u8 {
-    return @intCast(readReg32(reg) & 0xFF);
+    return readRegister(u8, reg);
 }
 
 pub fn writeReg8(reg: u32, val: u8) void {
-    writeReg32(reg, @intCast(val));
+    writeRegister(u8, reg, val);
 }
 
 // ─── MAC Address from EEPROM ─────────────────────────────────────────
@@ -222,11 +202,16 @@ fn initHardware(dev: *usb_dev.UsbDevice) bool {
     timerDelay(10);
     writeReg8(REG_CR, 0x00);
 
-    // Disable interrupts during init
-    writeReg16(REG_IMR, 0x0000);
-
-    // Clear pending interrupts
-    writeReg16(REG_ISR, 0xFFFF);
+    // The 8188E places both interrupt banks in system register space.
+    const is_8188e = dev.product_id == RTL8188EU_PID;
+    const imr = if (is_8188e) REG_HIMR_8188E else REG_HIMR_8192C;
+    const isr = if (is_8188e) REG_HISR_8188E else REG_HISR_8192C;
+    writeReg32(imr, 0);
+    writeReg32(isr, 0xFFFFFFFF);
+    if (is_8188e) {
+        writeReg32(REG_HIMRE_8188E, 0);
+        writeReg32(REG_HISRE_8188E, 0xFFFFFFFF);
+    }
 
     // Disable RX and TX
     writeReg32(REG_RCR, 0x00000000);
@@ -247,19 +232,8 @@ fn initHardware(dev: *usb_dev.UsbDevice) bool {
         serial.serialWrite("[RTL8188EU] Hardware init may be degraded (USB controller issue)\n");
     }
 
-    // Configure Receive Configuration Register
-    // Bits: APM (All Physical Match) = bit 5
-    //       AB (Accept Broadcast) = bit 1
-    //       AM (Accept Multicast) = bit 0
-    //       APM = bit 5
-    const rcr: u32 = (1 << 1) | // AB — Accept Broadcast
-        (1 << 5); // APM — Accept Physical Match
-    writeReg32(REG_RCR, rcr);
-
-    // Configure Transmit Configuration Register
-    // DISCW: disable CS/CA wait (bit 4)
-    const tcr: u32 = (1 << 4); // DISCW
-    writeReg32(REG_TCR, tcr);
+    // Accept physical-address matches and broadcasts.
+    const rcr: u32 = (1 << 1) | (1 << 3);
 
     // Set default channel (6 = 2.437 GHz)
     current_channel = 6;
@@ -273,7 +247,7 @@ fn initHardware(dev: *usb_dev.UsbDevice) bool {
     writeReg32(REG_RCR, rcr);
 
     // Clear interrupt status
-    writeReg16(REG_ISR, 0xFFFF);
+    writeReg32(isr, 0xFFFFFFFF);
 
     return true;
 }
@@ -299,6 +273,14 @@ fn timerDelay(ms: u32) void {
 
 // ─── Init Entry Point ────────────────────────────────────────────────
 
+pub fn disconnect(id: u32) void {
+    const dev = usb_device orelse return;
+    if (dev.id != id) return;
+    initialized = false;
+    usb_device = null;
+    @import("../../net/mod.zig").refreshUsbNic();
+}
+
 pub fn init(dev: *usb_dev.UsbDevice) bool {
     if (initialized) return true;
 
@@ -316,6 +298,8 @@ pub fn init(dev: *usb_dev.UsbDevice) bool {
 
     // Store device reference
     usb_device = dev;
+    bulk_in_ep = 0;
+    bulk_out_ep = 0;
 
     // Find bulk endpoints from device interface descriptors
     // For now, scan the parsed interface for bulk IN/OUT endpoints

@@ -328,7 +328,7 @@ pub fn scsiWrite10(sdev: *UsbStorageDrive, lba: u64, count: u16, buf: []const u8
 fn getDriveFromBlockDev(dev: *blockdev.BlockDevice) ?*UsbStorageDrive {
     var i: usize = 0;
     while (i < storage_drive_count) : (i += 1) {
-        if (&storage_drives[i].block_dev == dev) {
+        if (storage_drives[i].initialized and &storage_drives[i].block_dev == dev) {
             return &storage_drives[i];
         }
     }
@@ -353,9 +353,14 @@ fn blockTotalSectorsWrapper(dev: *blockdev.BlockDevice) u64 {
 // ─── Driver Lifecycle & Registration ────────────────────────────────────────
 
 pub fn initDrive(dev: *device.UsbDevice) bool {
-    if (storage_drive_count >= MAX_STORAGE_DRIVES) return false;
+    var index = storage_drive_count;
+    for (storage_drives[0..storage_drive_count], 0..) |*drive, i| {
+        if (drive.initialized and drive.dev == dev) return false;
+        if (!drive.initialized and !drive.block_dev.retained) index = i;
+    }
+    if (index == MAX_STORAGE_DRIVES) return false;
 
-    var sdev = &storage_drives[storage_drive_count];
+    const sdev = &storage_drives[index];
     sdev.dev = dev;
     sdev.lun = 0;
     sdev.tag_counter = 1;
@@ -404,7 +409,7 @@ pub fn initDrive(dev: *device.UsbDevice) bool {
     var name_buf: [32]u8 = @splat(0);
     const base_name = "usb-disk";
     @memcpy(name_buf[0..base_name.len], base_name);
-    name_buf[base_name.len] = @as(u8, @intCast(storage_drive_count)) + '0';
+    name_buf[base_name.len] = @as(u8, @intCast(index)) + '0';
 
     sdev.block_dev = blockdev.BlockDevice{
         .readFn = blockReadWrapper,
@@ -416,7 +421,7 @@ pub fn initDrive(dev: *device.UsbDevice) bool {
 
     blockdev.register(&sdev.block_dev);
     sdev.initialized = true;
-    storage_drive_count += 1;
+    if (index == storage_drive_count) storage_drive_count += 1;
 
     // Serial & console announcement
     const size_mb = (sdev.total_sectors * sdev.sector_size) / (1024 * 1024);
@@ -438,6 +443,15 @@ pub fn initDrive(dev: *device.UsbDevice) bool {
     return true;
 }
 
+pub fn disconnect(id: u32) void {
+    for (storage_drives[0..storage_drive_count]) |*drive| {
+        if (!drive.initialized or drive.dev.id != id) continue;
+        drive.initialized = false;
+        blockdev.unregister(&drive.block_dev);
+        if (partition.disconnect(&drive.block_dev)) drive.block_dev.retained = true;
+    }
+}
+
 /// Scan all connected USB devices and attach USB Mass Storage drives
 pub fn init() usize {
     var initialized_count: usize = 0;
@@ -451,7 +465,7 @@ pub fn init() usize {
         if (!is_storage) {
             var if_idx: usize = 0;
             while (if_idx < dev.interface_count) : (if_idx += 1) {
-                if (dev.interfaces[if_idx].class_code == @intFromEnum(types.UsbDeviceClass.mass_storage)) {
+                if (dev.interfaces[if_idx].class_code == @backingInt(types.UsbDeviceClass.mass_storage)) {
                     is_storage = true;
                     break;
                 }
@@ -476,7 +490,11 @@ pub fn printStatus(
 ) void {
     _ = writeHexFn;
     writeFn("=== USB Mass Storage Subsystem ===\n\n");
-    if (storage_drive_count == 0) {
+    var visible = false;
+    for (storage_drives[0..storage_drive_count]) |*drive| {
+        if (drive.initialized or drive.block_dev.retained) visible = true;
+    }
+    if (!visible) {
         writeFn("  No active USB mass storage drives attached.\n\n");
         return;
     }
@@ -484,6 +502,7 @@ pub fn printStatus(
     var i: usize = 0;
     while (i < storage_drive_count) : (i += 1) {
         const d = &storage_drives[i];
+        if (!d.initialized and !d.block_dev.retained) continue;
         writeFn("  Drive #");
         writeDecFn(i + 1);
         writeFn(" (");
@@ -491,7 +510,7 @@ pub fn printStatus(
         var n_len: usize = 0;
         while (n_len < d.block_dev.name.len and d.block_dev.name[n_len] != 0) : (n_len += 1) {}
         writeFn(d.block_dev.name[0..n_len]);
-        writeFn("):\n");
+        writeFn(if (d.initialized) "):\n" else ") [offline]:\n");
 
         writeFn("    Vendor:       ");
         writeFn(fixedText(d.vendor[0..]));

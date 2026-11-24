@@ -9,7 +9,7 @@ const STATUS: u32 = 0x0008;
 const RCTL: u32 = 0x0100;
 const TCTL: u32 = 0x0400;
 const ICR: u32 = 0x00C0;
-const IMS: u32 = 0x00D0;
+const IMC: u32 = 0x00D8;
 const RDBAL: u32 = 0x02800;
 const RDBAH: u32 = 0x02804;
 const RDLEN: u32 = 0x02808;
@@ -119,12 +119,18 @@ fn delayMs(ms: u32) void {
     }
 }
 
-fn readEeprom(addr: u32) u16 {
-    mmioWrite(EERD, (addr << 2) | 0x01);
+fn readEeprom(addr: u32, device_id: u16) u16 {
+    const pcie = switch (device_id) {
+        0x10D3, 0x10EA, 0x1539, 0x1502, 0x1503 => true,
+        else => false,
+    };
+    const addr_shift: u5 = if (pcie) 2 else 8;
+    const done: u32 = if (pcie) 1 << 1 else 1 << 4;
+    mmioWrite(EERD, (addr << addr_shift) | 1);
     var timeout: u32 = 0;
     while (timeout < 10000) : (timeout += 1) {
         const val = mmioRead(EERD);
-        if ((val & 0x10) != 0) {
+        if ((val & done) != 0) {
             return @intCast((val >> 16) & 0xFFFF);
         }
     }
@@ -170,7 +176,7 @@ pub fn init(dev: *pci.PciDevice) bool {
     }
 
     // Mask all interrupts first
-    mmioWrite(IMS, 0x00000000);
+    mmioWrite(IMC, 0xFFFFFFFF);
 
     // Clear any pending interrupts
     _ = mmioRead(ICR);
@@ -191,9 +197,9 @@ pub fn init(dev: *pci.PciDevice) bool {
     port.serialWrite("[E1000] Reset complete\n");
 
     // Try reading MAC from EEPROM
-    const w0 = readEeprom(0);
-    const w1 = readEeprom(1);
-    const w2 = readEeprom(2);
+    const w0 = readEeprom(0, dev.device_id);
+    const w1 = readEeprom(1, dev.device_id);
+    const w2 = readEeprom(2, dev.device_id);
 
     if (w0 != 0 or w1 != 0 or w2 != 0) {
         mac[0] = @intCast(w0 & 0xFF);
@@ -249,7 +255,7 @@ pub fn init(dev: *pci.PciDevice) bool {
 
     // Leave RX interrupts masked: the stack polls (net.poll) and an unhandled
     // RXDW interrupt on a vector with no handler just burns time.
-    mmioWrite(IMS, 0x00000000);
+    mmioWrite(IMC, 0xFFFFFFFF);
 
     initialized = true;
     port.serialWrite("[E1000] Init complete, link up\n");

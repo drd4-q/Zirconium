@@ -50,6 +50,9 @@ pub const UsbController = struct {
     inst_idx: u8 = 0,
     num_ports: u8,
     ports: [32]UsbPortStatus,
+    port_changes: u32 = 0,
+    port_debounce: u32 = 0,
+    schedule_dirty: bool = false,
 };
 
 pub var controllers: [MAX_USB_CONTROLLERS]UsbController = undefined;
@@ -89,12 +92,40 @@ pub fn setHidDebug(enabled: bool) void {
     hid_input.debug = enabled;
 }
 
+// Keep device records at stable addresses for class drivers and DMA.
+fn activeDeviceCount() usize {
+    var count: usize = 0;
+    for (usb_devices[0..usb_device_count]) |*dev| {
+        if (dev.active) count += 1;
+    }
+    return count;
+}
+
+fn hasDeviceSpace() bool {
+    if (usb_device_count < MAX_USB_DEVICES) return true;
+    for (usb_devices[0..usb_device_count]) |*dev| {
+        if (!dev.active) return true;
+    }
+    return false;
+}
+
+fn reserveDevice() ?usize {
+    for (usb_devices[0..usb_device_count], 0..) |dev, i| {
+        if (!dev.active) return i;
+    }
+    if (usb_device_count == MAX_USB_DEVICES) return null;
+    usb_device_count += 1;
+    usb_devices[usb_device_count - 1] = .{};
+    return usb_device_count - 1;
+}
+
 fn enumerateCompositeInterfaces(dev: *device.UsbDevice, c_idx: u8, p: u8, is_low_speed: bool, new_addr: u8) void {
     var if_idx: usize = 1;
-    while (if_idx < dev.interface_count and usb_device_count < MAX_USB_DEVICES) : (if_idx += 1) {
+    while (if_idx < dev.interface_count) : (if_idx += 1) {
         const iface = &dev.interfaces[if_idx];
         if (iface.class_code == 0x03) {
-            var dev_extra = &usb_devices[usb_device_count];
+            const index = reserveDevice() orelse break;
+            var dev_extra = &usb_devices[index];
             dev_extra.* = .{};
             dev_extra.id = dev.id;
             dev_extra.active = true;
@@ -111,6 +142,8 @@ fn enumerateCompositeInterfaces(dev: *device.UsbDevice, c_idx: u8, p: u8, is_low
             dev_extra.interfaces = dev.interfaces;
             dev_extra.interface_count = dev.interface_count;
             dev_extra.is_wireless = dev.is_wireless;
+            dev_extra.parent_id = dev.parent_id;
+            dev_extra.parent_port = dev.parent_port;
             dev_extra.xhci_slot_id = dev.xhci_slot_id;
             dev_extra.xhci_slot_idx = dev.xhci_slot_idx;
             dev_extra.xhci_parent_slot_id = dev.xhci_parent_slot_id;
@@ -160,8 +193,6 @@ fn enumerateCompositeInterfaces(dev: *device.UsbDevice, c_idx: u8, p: u8, is_low
             serial.serialWrite(" EP_IN=");
             serial.serialWriteDec(dev_extra.ep_in);
             serial.serialWrite(")\n");
-
-            usb_device_count += 1;
         }
     }
 }
@@ -201,12 +232,15 @@ fn relinkUhciControllerSchedule(u_ctrl: *uhci.UhciController, ctrl_index: u8) vo
 
         const max_p: u32 = @min(@max(dev.ep_max_packet, 8), 64);
 
-        dev.td.link = 1; // Terminate
-        dev.td.ctrl_status = uhci.TD_CTRL_ACTIVE | uhci.TD_CTRL_3ERRORS | (if (dev.low_speed) uhci.TD_CTRL_LOWSPEED else 0) | uhci.TD_CTRL_SPD;
-        dev.td.token = 0x69 | (@as(u32, dev.addr) << 8) | (@as(u32, dev.ep_in) << 15) | (@as(u32, dev.toggle) << 19) | ((max_p - 1) << 21);
-        dev.td.buffer = @intCast(@intFromPtr(&dev.report_buf));
+        if (!dev.periodic_linked) {
+            dev.td.link = 1; // Terminate
+            dev.td.ctrl_status = uhci.TD_CTRL_ACTIVE | uhci.TD_CTRL_3ERRORS | (if (dev.low_speed) uhci.TD_CTRL_LOWSPEED else 0) | uhci.TD_CTRL_SPD;
+            dev.td.token = 0x69 | (@as(u32, dev.addr) << 8) | (@as(u32, dev.ep_in) << 15) | (@as(u32, dev.toggle) << 19) | ((max_p - 1) << 21);
+            dev.td.buffer = @intCast(@intFromPtr(&dev.report_buf));
 
-        dev.qh.element_link = @intCast(@intFromPtr(&dev.td));
+            dev.qh.element_link = @intCast(@intFromPtr(&dev.td));
+            dev.periodic_linked = true;
+        }
         dev.qh.head_link = 1;
 
         if (prev_qh) |pq| {
@@ -254,24 +288,28 @@ fn relinkEhciControllerSchedule(e_ctrl: *ehci.EhciController, ctrl_index: u8) vo
 
         const max_p: u32 = @min(@max(dev.ep_max_packet, 8), 64);
 
-        dev.ehci_qtd.next_qtd = 1; // Terminate
-        dev.ehci_qtd.alt_next_qtd = 1;
-        dev.ehci_qtd.token = ehci.QTD_ACTIVE | ehci.QTD_PID_IN | ehci.QTD_3ERRORS | (max_p << 16) | (@as(u32, dev.toggle) << 31);
-        dev.ehci_qtd.buf[0] = @intCast(@intFromPtr(&dev.report_buf));
+        if (!dev.periodic_linked) {
+            dev.ehci_qtd.next_qtd = 1; // Terminate
+            dev.ehci_qtd.alt_next_qtd = 1;
+            dev.ehci_qtd.token = ehci.QTD_ACTIVE | ehci.QTD_PID_IN | ehci.QTD_3ERRORS | (max_p << 16) | (@as(u32, dev.toggle) << 31);
+            dev.ehci_qtd.buf[0] = @intCast(@intFromPtr(&dev.report_buf));
 
-        const speed_val: u32 = if (dev.low_speed) 1 else if (dev.speed == .high) 2 else 0;
+            const speed_val: u32 = if (dev.low_speed) 1 else if (dev.speed == .high) 2 else 0;
 
-        dev.ehci_qh.horizontal_link = 1;
-        dev.ehci_qh.ep_characteristics = (@as(u32, dev.addr)) |
-            (@as(u32, dev.ep_in) << 8) |
-            (speed_val << 12) |
-            (1 << 14) | // DTC = 1
-            (max_p << 16);
-        dev.ehci_qh.ep_capabilities = 0x01 | (0x1C << 8) | (1 << 30); // s-mask=1, c-mask=0x1C, Mult=1
-        dev.ehci_qh.current_qtd = 1;
-        dev.ehci_qh.overlay_next_qtd = @intCast(@intFromPtr(&dev.ehci_qtd));
-        dev.ehci_qh.overlay_alt_next_qtd = 1;
-        dev.ehci_qh.overlay_token = 0;
+            dev.ehci_qh.horizontal_link = 1;
+            dev.ehci_qh.ep_characteristics = (@as(u32, dev.addr)) |
+                (@as(u32, dev.ep_in) << 8) |
+                (speed_val << 12) |
+                (1 << 14) | // DTC = 1
+                (max_p << 16);
+            dev.ehci_qh.ep_capabilities = 0x01 | (0x1C << 8) | (1 << 30); // s-mask=1, c-mask=0x1C, Mult=1
+            dev.ehci_qh.current_qtd = 1;
+            dev.ehci_qh.overlay_next_qtd = @intCast(@intFromPtr(&dev.ehci_qtd));
+            dev.ehci_qh.overlay_alt_next_qtd = 1;
+            dev.ehci_qh.overlay_token = 0;
+
+            dev.periodic_linked = true;
+        }
 
         const interval: usize = @max(@as(usize, dev.ep_interval), 1);
         e_ctrl.linkInterruptQhScheduled(&dev.ehci_qh, hid_index, interval);
@@ -359,6 +397,9 @@ pub fn init() void {
         ctrl.io_base = pci_ctrl.io_base;
         ctrl.mmio_base = pci_ctrl.mmio_base;
         ctrl.num_ports = 0;
+        ctrl.port_changes = 0;
+        ctrl.port_debounce = 0;
+        ctrl.schedule_dirty = false;
 
         switch (pci_ctrl.ctrl_type) {
             .uhci => {
@@ -367,38 +408,13 @@ pub fn init() void {
                     var u = &uhci_instances[uhci_count];
                     if (u.init(pci_ctrl, c_idx)) {
                         ctrl.num_ports = u.num_ports;
-                        var p: u8 = 0;
-                        while (p < u.num_ports) : (p += 1) {
+                        uhci_count += 1;
+                        for (0..ctrl.num_ports) |p| {
                             ctrl.ports[p] = u.ports[p];
-                            if (u.ports[p].connected and u.ports[p].enabled) {
-                                if (usb_device_count < MAX_USB_DEVICES) {
-                                    current_uhci_ctrl = u;
-                                    const is_low_speed = (u.ports[p].speed.len > 0 and u.ports[p].speed[0] == 'L');
-                                    current_uhci_low_speed = is_low_speed;
-
-                                    var dev = &usb_devices[usb_device_count];
-                                    dev.* = .{};
-                                    dev.id = allocateUsbDeviceId();
-                                    const new_addr: u8 = @intCast(usb_device_count + 1);
-                                    if (device.enumerateDevice(
-                                        c_idx,
-                                        p,
-                                        is_low_speed,
-                                        if (is_low_speed) .low else .full,
-                                        dev,
-                                        new_addr,
-                                        uhciCtrlTransferWrapper,
-                                        false,
-                                    )) {
-                                        ctrl.ports[p].device_desc = dev.dev_type.name();
-                                        usb_device_count += 1;
-                                        enumerateCompositeInterfaces(dev, c_idx, p, is_low_speed, new_addr);
-                                    }
-                                }
-                            }
+                            if (ctrl.ports[p].connected and ctrl.ports[p].enabled)
+                                _ = enumerateRootPort(c_idx, @intCast(p), false);
                         }
                         relinkUhciControllerSchedule(u, c_idx);
-                        uhci_count += 1;
                     }
                 }
             },
@@ -408,35 +424,13 @@ pub fn init() void {
                     var e = &ehci_instances[ehci_count];
                     if (e.init(pci_ctrl, c_idx)) {
                         ctrl.num_ports = e.num_ports;
-                        var p: u8 = 0;
-                        while (p < e.num_ports) : (p += 1) {
+                        ehci_count += 1;
+                        for (0..ctrl.num_ports) |p| {
                             ctrl.ports[p] = e.ports[p];
-                            if (e.ports[p].connected and e.ports[p].enabled) {
-                                if (usb_device_count < MAX_USB_DEVICES) {
-                                    current_ehci_ctrl = e;
-                                    var dev = &usb_devices[usb_device_count];
-                                    dev.* = .{};
-                                    dev.id = allocateUsbDeviceId();
-                                    const new_addr: u8 = @intCast(usb_device_count + 1);
-                                    if (device.enumerateDevice(
-                                        c_idx,
-                                        p,
-                                        false,
-                                        .high,
-                                        dev,
-                                        new_addr,
-                                        ehciCtrlTransferWrapper,
-                                        false,
-                                    )) {
-                                        ctrl.ports[p].device_desc = dev.dev_type.name();
-                                        usb_device_count += 1;
-                                        enumerateCompositeInterfaces(dev, c_idx, p, false, new_addr);
-                                    }
-                                }
-                            }
+                            if (ctrl.ports[p].connected and ctrl.ports[p].enabled)
+                                _ = enumerateRootPort(c_idx, @intCast(p), false);
                         }
                         relinkEhciControllerSchedule(e, c_idx);
-                        ehci_count += 1;
                     }
                 }
             },
@@ -446,121 +440,13 @@ pub fn init() void {
                     var x = &xhci_instances[xhci_count];
                     if (x.init(pci_ctrl, c_idx)) {
                         ctrl.num_ports = x.num_ports;
-                        var p: u8 = 0;
-                        while (p < x.num_ports) : (p += 1) {
-                            ctrl.ports[p] = x.ports[p];
-                            if (x.ports[p].connected and x.ports[p].enabled) {
-                                if (usb_device_count < MAX_USB_DEVICES) {
-                                    const speed_code = x.getPortSpeedCode(p);
-                                    if (x.enableSlot()) |slot_id| {
-                                        if (x.allocSlot(slot_id, p, speed_code)) |slot_idx| {
-                                            // Address the device first (with guessed MPS=64 for full-speed).
-                                            // This assigns a USB address and programs EP0 context.
-                                            if (x.addressDevice(slot_idx, p, speed_code, null)) {
-                                                current_xhci_ctrl = x;
-                                                current_xhci_slot_idx = slot_idx;
-
-                                                // Get the assigned USB address.
-                                                const assigned_addr = x.assignedAddress(slot_idx) orelse {
-                                                    serial.serialWrite("[XHCI] Root port device has no assigned USB address\n");
-                                                    x.disableSlot(slot_id);
-                                                    continue;
-                                                };
-
-                                                // Read first 8 bytes of device descriptor at the ASSIGNED address
-                                                // to get the real bMaxPacketSize0. Use max_packet0=8 for this
-                                                // initial read: it works for all bMaxPacketSize0 values (8, 16, 32, 64)
-                                                // because the device will send exactly 8 bytes and the transfer
-                                                // completes as a normal short packet.
-                                                var dev_desc_8: [8]u8 = @splat(0);
-                                                const get_desc_pkt = UsbSetupPacket{
-                                                    .bmRequestType = 0x80,
-                                                    .bRequest = types.REQ_GET_DESCRIPTOR,
-                                                    .wValue = 0x0100,
-                                                    .wIndex = 0,
-                                                    .wLength = 8,
-                                                };
-                                                var max_packet0: ?u8 = null;
-                                                if (x.controlTransfer(slot_idx, 8, &get_desc_pkt, null, &dev_desc_8)) {
-                                                    max_packet0 = switch (dev_desc_8[7]) {
-                                                        16 => 16,
-                                                        32 => 32,
-                                                        64 => 64,
-                                                        else => 8,
-                                                    };
-                                                }
-
-                                                // Update EP0 Max Packet Size with the real value from the descriptor.
-                                                if (max_packet0) |mp| {
-                                                    if (!x.updateEp0MaxPacket(slot_idx, mp)) {
-                                                        serial.serialWrite("[XHCI] EP0 max-packet update failed\n");
-                                                    }
-                                                }
-
-                                                var dev = &usb_devices[usb_device_count];
-                                                dev.* = .{};
-                                                dev.id = allocateUsbDeviceId();
-                                                dev.xhci_slot_id = slot_id;
-                                                dev.xhci_slot_idx = @intCast(slot_idx);
-                                                dev.xhci_root_port = p + 1;
-                                                dev.xhci_route = 0;
-                                                dev.xhci_hub_depth = 0;
-
-                                                const is_low_speed = (speed_code == 2);
-                                                const dev_speed: UsbSpeed = if (is_low_speed)
-                                                    .low
-                                                else if (speed_code == 3)
-                                                    .high
-                                                else if (speed_code >= 4)
-                                                    .super_speed
-                                                else
-                                                    .full;
-
-                                                // Enumerate with already_addressed=true (device already has its USB address).
-                                                if (device.enumerateDevice(
-                                                    c_idx,
-                                                    p,
-                                                    is_low_speed,
-                                                    dev_speed,
-                                                    dev,
-                                                    assigned_addr,
-                                                    xhciCtrlTransferWrapper,
-                                                    true,
-                                                )) {
-                                                    ctrl.ports[p].device_desc = dev.dev_type.name();
-                                                    usb_device_count += 1;
-                                                    const extra_start = usb_device_count;
-enumerateCompositeInterfaces(dev, c_idx, p, is_low_speed, assigned_addr);
-
-                                                    // Configure endpoints from the parsed interface class. HID gets interrupt-IN
-                                                    // queues; storage and Wi-Fi get bulk endpoints.
-                                                    if (!x.updateEp0MaxPacket(slot_idx, dev.ep0_max_packet)) {
-                                                        serial.serialWrite("[XHCI] EP0 max-packet update failed\n");
-                                                    }
-                                                    configureXhciDeviceEndpoints(x, dev);
-
-                                                    // Configure composite interface records as well.
-                                                    var sec_i = extra_start;
-                                                    while (sec_i < usb_device_count) : (sec_i += 1) {
-                                                        const sec_dev = &usb_devices[sec_i];
-                                                        if (sec_dev.active) {
-                                                            configureXhciDeviceEndpoints(x, sec_dev);
-                                                        }
-                                                    }
-                                                } else {
-                                                    x.disableSlot(slot_id);
-                                                }
-                                            } else {
-                                                x.disableSlot(slot_id);
-                                            }
-                                        } else {
-                                            x.disableSlot(slot_id);
-                                        }
-                                    }
-                                }
-                            }
-                        }
                         xhci_count += 1;
+                        for (0..ctrl.num_ports) |p| {
+                            _ = x.samplePort(@intCast(p));
+                            ctrl.ports[p] = x.ports[p];
+                            if (ctrl.ports[p].connected and ctrl.ports[p].enabled)
+                                _ = enumerateRootPort(c_idx, @intCast(p), false);
+                        }
                     }
                 }
             },
@@ -593,48 +479,14 @@ enumerateCompositeInterfaces(dev, c_idx, p, is_low_speed, assigned_addr);
         while (u_idx < uhci_count) : (u_idx += 1) {
             var u = &uhci_instances[u_idx];
             const c_idx = u.id;
-            u.checkPorts();
-
-            var p: u8 = 0;
             var newly_added = false;
-            while (p < u.num_ports) : (p += 1) {
-                if (u.ports[p].connected and u.ports[p].enabled) {
-                    var already_enum = false;
-                    var d: usize = 0;
-                    while (d < usb_device_count) : (d += 1) {
-                        if (usb_devices[d].ctrl_idx == c_idx and usb_devices[d].port == p + 1) {
-                            already_enum = true;
-                            break;
-                        }
-                    }
-
-                    if (!already_enum and usb_device_count < MAX_USB_DEVICES) {
-                        current_uhci_ctrl = u;
-                        const is_low_speed = (u.ports[p].speed.len > 0 and u.ports[p].speed[0] == 'L');
-                        current_uhci_low_speed = is_low_speed;
-
-                        var dev = &usb_devices[usb_device_count];
-                        dev.* = .{};
-                        dev.id = allocateUsbDeviceId();
-                        const new_addr: u8 = @intCast(usb_device_count + 1);
-                        if (device.enumerateDevice(
-                            c_idx,
-                            p,
-                            is_low_speed,
-                            if (is_low_speed) .low else .full,
-                            dev,
-                            new_addr,
-                            uhciCtrlTransferWrapper,
-                            false,
-                        )) {
-                            controllers[c_idx].ports[p] = u.ports[p];
-                            controllers[c_idx].ports[p].device_desc = dev.dev_type.name();
-                            usb_device_count += 1;
-                            enumerateCompositeInterfaces(dev, c_idx, p, is_low_speed, new_addr);
-                            newly_added = true;
-                        }
-                    }
-                }
+            for (0..u.num_ports) |port_idx| {
+                const p: u8 = @intCast(port_idx);
+                if (controllers[c_idx].ports[p].connected) continue;
+                u.checkPort(p);
+                controllers[c_idx].ports[p] = u.ports[p];
+                if (u.ports[p].connected and u.ports[p].enabled)
+                    newly_added = enumerateRootPort(c_idx, p, false) or newly_added;
             }
             if (newly_added) {
                 relinkUhciControllerSchedule(u, c_idx);
@@ -648,12 +500,12 @@ enumerateCompositeInterfaces(dev, c_idx, p, is_low_speed, assigned_addr);
         serial.serialWrite("[USB] Subsystem initialized with ");
         serial.serialWriteDec(controller_count);
         serial.serialWrite(" controller(s), ");
-        serial.serialWriteDec(usb_device_count);
+        serial.serialWriteDec(activeDeviceCount());
         serial.serialWrite(" active USB device(s).\n");
     }
 
     // ─── Detect and initialize RTL8188EU / RTL8192CU Wi-Fi adapters ───
-    {
+    if (config.features.usb_wifi) {
         const rtl = @import("rtl8188eu.zig");
         var d_idx: usize = 0;
         while (d_idx < usb_device_count) : (d_idx += 1) {
@@ -673,82 +525,10 @@ enumerateCompositeInterfaces(dev, c_idx, p, is_low_speed, assigned_addr);
 
     initialized = true;
 
-    // ─── Downstream USB Hub Port Power & Enumeration (Class 0x09) ───
-    const CtrlFnPtr = *const fn (addr: u8, maxp0: u8, setup: *const types.UsbSetupPacket, dout: ?[]const u8, din: ?[]u8) bool;
-    var d_h: usize = 0;
-    while (d_h < usb_device_count) : (d_h += 1) {
-        const hub_dev = &usb_devices[d_h];
-        if (!hub_dev.active or hub_dev.dev_type != .hub) continue;
-        const ctrl = &controllers[hub_dev.ctrl_idx];
-        const ctrl_fn: ?CtrlFnPtr = switch (ctrl.ctrl_type) {
-            .uhci => uhciCtrlTransferWrapper,
-            .ehci => ehciCtrlTransferWrapper,
-            .xhci => xhciCtrlTransferWrapper,
-            else => null,
-        };
-        if (ctrl_fn) |cfn| {
-            setControlContext(hub_dev);
-            var hub_ports: [8]hub.HubPortInfo = undefined;
-            var hub_num_ports: u8 = 0;
-            var hub_think_time: u8 = 0;
-            const num_conn = hub.configureHubPorts(hub_dev.addr, hub_dev.ep0_max_packet, cfn, hub_ports[0..], &hub_num_ports, &hub_think_time);
-            if (ctrl.ctrl_type == .xhci and hub_dev.xhci_slot_id != 0 and ctrl.inst_idx < xhci_count) {
-                const x = &xhci_instances[ctrl.inst_idx];
-                const hub_is_high_speed = hub_dev.speed == .high;
-                if (!x.markHub(
-                    hub_dev.xhci_slot_idx,
-                    hub_num_ports,
-                    hub_is_high_speed and hub_dev.xhci_hub_multi_tt,
-                    hub_think_time,
-                )) {
-                    serial.serialWrite("[XHCI] Hub context update failed\n");
-                }
-            }
-            var p_i: usize = 0;
-            while (p_i < num_conn and usb_device_count < MAX_USB_DEVICES) : (p_i += 1) {
-                const hp = &hub_ports[p_i];
-                if (!hp.connected or !hp.enabled) continue;
-
-                const dev = &usb_devices[usb_device_count];
-                if (ctrl.ctrl_type == .xhci and hub_dev.xhci_slot_id != 0 and ctrl.inst_idx < xhci_count) {
-                    const x = &xhci_instances[ctrl.inst_idx];
-                    const shift: u5 = @intCast(@min(@as(usize, hub_dev.xhci_hub_depth) * 4, 19));
-                    const port_route: u32 = @as(u32, @min(hp.port, 15)) << shift;
-                    const route = hub_dev.xhci_route | port_route;
-                    if (enumerateXhciHubChild(x, hub_dev, hp, dev, route, hub_dev.xhci_hub_depth + 1)) {
-                        usb_device_count += 1;
-                        const extra_start = usb_device_count;
-                        enumerateCompositeInterfaces(dev, hub_dev.ctrl_idx, hp.port - 1, hp.speed == .low, dev.addr);
-                        if (!x.updateEp0MaxPacket(dev.xhci_slot_idx, dev.ep0_max_packet)) {
-                            serial.serialWrite("[XHCI] child EP0 max-packet update failed\n");
-                        }
-                        configureXhciDeviceEndpoints(x, dev);
-                        var extra_i = extra_start;
-                        while (extra_i < usb_device_count) : (extra_i += 1) {
-                            configureXhciDeviceEndpoints(x, &usb_devices[extra_i]);
-                        }
-                    }
-                } else {
-                    const new_addr: u8 = @intCast(usb_device_count + 1);
-                    dev.* = .{};
-                    dev.id = allocateUsbDeviceId();
-                    setControlContext(hub_dev);
-                    if (device.enumerateDevice(
-                        hub_dev.ctrl_idx,
-                        hp.port - 1,
-                        hp.speed == .low,
-                        hp.speed,
-                        dev,
-                        new_addr,
-                        cfn,
-                        false,
-                    )) {
-                        usb_device_count += 1;
-                        enumerateCompositeInterfaces(dev, hub_dev.ctrl_idx, hp.port - 1, hp.speed == .low, new_addr);
-                    }
-                }
-            }
-        }
+    var hub_index: usize = 0;
+    while (hub_index < usb_device_count) : (hub_index += 1) {
+        const dev = &usb_devices[hub_index];
+        if (dev.active and dev.dev_type == .hub) enumerateHub(dev, false);
     }
 
     // A UHCI hub whose children arrived in the pass above needs its
@@ -765,13 +545,8 @@ enumerateCompositeInterfaces(dev, c_idx, p, is_low_speed, assigned_addr);
     // report descriptor (`hid_add_device` runs at probe time, and the probe
     // happens for hub children too).
     hid_core.init();
-    var d_k: usize = 0;
-    while (d_k < usb_device_count) : (d_k += 1) {
-        const dev = &usb_devices[d_k];
-        if (!dev.active) continue;
-        const iface = findInterfaceByNumber(dev, dev.interface_num) orelse continue;
-        if (iface.class_code != 0x03) continue;
-        _ = hid_core.registerHidDevice(d_k, dev, dev.interface_num, iface.driver_type);
+    for (usb_devices[0..usb_device_count], 0..) |*dev, i| {
+        if (dev.active) registerHid(i, dev);
     }
 
     const storage_count = storage.init();
@@ -785,6 +560,178 @@ enumerateCompositeInterfaces(dev, c_idx, p, is_low_speed, assigned_addr);
     if (serial_mod.ftdi.probe()) {
         serial.serialWrite("[USB] USB serial adapter initialized\n");
     }
+}
+
+const CtrlFnPtr = *const fn (addr: u8, maxp0: u8, setup: *const types.UsbSetupPacket, dout: ?[]const u8, din: ?[]u8) bool;
+
+fn registerHid(index: usize, dev: *UsbDevice) void {
+    const iface = findInterfaceByNumber(dev, dev.interface_num) orelse return;
+    if (iface.class_code == 0x03)
+        _ = hid_core.registerHidDevice(index, dev, dev.interface_num, iface.driver_type);
+}
+
+fn finishEnumeration(index: usize, ctrl: *UsbController, live: bool) void {
+    const dev = &usb_devices[index];
+    enumerateCompositeInterfaces(dev, dev.ctrl_idx, dev.port - 1, dev.low_speed, dev.addr);
+    if (live) {
+        for (usb_devices[0..usb_device_count], 0..) |*iface, i| {
+            if (iface.active and iface.id == dev.id) registerHid(i, iface);
+        }
+    }
+    if (ctrl.ctrl_type == .xhci) {
+        const x = &xhci_instances[ctrl.inst_idx];
+        if (dev.speed == .full and !x.updateEp0MaxPacket(dev.xhci_slot_idx, dev.ep0_max_packet))
+            serial.serialWrite("[XHCI] EP0 max-packet update failed\n");
+        for (usb_devices[0..usb_device_count]) |*iface| {
+            if (iface.active and iface.id == dev.id) configureXhciDeviceEndpoints(x, iface);
+        }
+    }
+}
+
+fn enumerateRootPort(c_idx: u8, p: u8, live: bool) bool {
+    const ctrl = &controllers[c_idx];
+    const index = reserveDevice() orelse return false;
+    const dev = &usb_devices[index];
+    dev.* = .{};
+    dev.id = allocateUsbDeviceId();
+    const ok = switch (ctrl.ctrl_type) {
+        .uhci => blk: {
+            current_uhci_ctrl = &uhci_instances[ctrl.inst_idx];
+            const low = std.mem.startsWith(u8, ctrl.ports[p].speed, "Low");
+            current_uhci_low_speed = low;
+            break :blk device.enumerateDevice(c_idx, p, low, if (low) .low else .full, dev, @intCast(index + 1), uhciCtrlTransferWrapper, false);
+        },
+        .ehci => blk: {
+            current_ehci_ctrl = &ehci_instances[ctrl.inst_idx];
+            break :blk device.enumerateDevice(c_idx, p, false, .high, dev, @intCast(index + 1), ehciCtrlTransferWrapper, false);
+        },
+        .xhci => enumerateXhciRoot(&xhci_instances[ctrl.inst_idx], c_idx, p, dev),
+        else => false,
+    };
+    if (!ok) {
+        dev.active = false;
+        return false;
+    }
+
+    ctrl.ports[p].device_desc = dev.dev_type.name();
+    finishEnumeration(index, ctrl, live);
+    if (live and dev.dev_type == .hub) enumerateHub(dev, true);
+    return true;
+}
+
+fn enumerateXhciRoot(x: *xhci.XhciController, c_idx: u8, p: u8, dev: *UsbDevice) bool {
+    const speed_code = x.getPortSpeedCode(p);
+    const slot_id = x.enableSlot() orelse return false;
+    var enumerated = false;
+    defer if (!enumerated) {
+        x.disableSlot(slot_id);
+    };
+    const slot_idx = x.allocSlot(slot_id, p, speed_code) orelse return false;
+    if (!x.addressDevice(slot_idx, p, speed_code, null)) return false;
+    const addr = x.assignedAddress(slot_idx) orelse return false;
+    current_xhci_ctrl = x;
+    current_xhci_slot_idx = slot_idx;
+    // Read first 8 bytes of device descriptor at the ASSIGNED address
+    // to get the real bMaxPacketSize0. Use max_packet0=8 for this
+    // initial read: it works for all bMaxPacketSize0 values (8, 16, 32, 64)
+    // because the device will send exactly 8 bytes and the transfer
+    // completes as a normal short packet.
+    var dev_desc_8: [8]u8 = @splat(0);
+    const get_desc_pkt = UsbSetupPacket{
+        .bmRequestType = 0x80,
+        .bRequest = types.REQ_GET_DESCRIPTOR,
+        .wValue = 0x0100,
+        .wIndex = 0,
+        .wLength = 8,
+    };
+    var max_packet0: ?u8 = null;
+    if (speed_code == 1 and x.controlTransfer(slot_idx, 8, &get_desc_pkt, null, &dev_desc_8)) {
+        max_packet0 = switch (dev_desc_8[7]) {
+            16 => 16,
+            32 => 32,
+            64 => 64,
+            else => 8,
+        };
+    }
+
+    // Update EP0 Max Packet Size with the real value from the descriptor.
+    if (max_packet0) |mp| {
+        if (!x.updateEp0MaxPacket(slot_idx, mp)) {
+            serial.serialWrite("[XHCI] EP0 max-packet update failed\n");
+        }
+    }
+
+    dev.xhci_slot_id = slot_id;
+    dev.xhci_slot_idx = @intCast(slot_idx);
+    dev.xhci_root_port = p + 1;
+    const speed: UsbSpeed = switch (speed_code) {
+        2 => .low,
+        3 => .high,
+        4 => .super_speed,
+        5 => .super_speed_plus,
+        else => .full,
+    };
+    enumerated = device.enumerateDevice(c_idx, p, speed == .low, speed, dev, addr, xhciCtrlTransferWrapper, true);
+    return enumerated;
+}
+
+fn hubControl(ctrl: *UsbController) ?CtrlFnPtr {
+    return switch (ctrl.ctrl_type) {
+        .uhci => uhciCtrlTransferWrapper,
+        .ehci => ehciCtrlTransferWrapper,
+        .xhci => xhciCtrlTransferWrapper,
+        else => null,
+    };
+}
+
+fn enumerateHub(hub_dev: *UsbDevice, live: bool) void {
+    const ctrl = &controllers[hub_dev.ctrl_idx];
+    const cfn = hubControl(ctrl) orelse return;
+    setControlContext(hub_dev);
+    var ports: [8]hub.HubPortInfo = undefined;
+    var num_ports: u8 = 0;
+    var think_time: u8 = 0;
+    const connected = hub.configureHubPorts(hub_dev.addr, hub_dev.ep0_max_packet, cfn, &ports, &num_ports, &think_time);
+    if (ctrl.ctrl_type == .xhci) {
+        const x = &xhci_instances[ctrl.inst_idx];
+        if (!x.markHub(hub_dev.xhci_slot_idx, num_ports, hub_dev.speed == .high and
+            hub_dev.xhci_hub_multi_tt, think_time))
+        {
+            serial.serialWrite("[XHCI] Hub context update failed\n");
+            return;
+        }
+    }
+    hub_dev.hub_port_count = @min(num_ports, ports.len);
+    for (ports[0..connected]) |*hp| {
+        hub_dev.hub_attempted |= @as(u8, 1) << @as(u3, @intCast(hp.port - 1));
+        if (hp.connected and hp.enabled) attachHubChild(hub_dev, hp, cfn, live);
+    }
+}
+
+fn attachHubChild(parent: *UsbDevice, hp: *hub.HubPortInfo, cfn: CtrlFnPtr, live: bool) void {
+    if (parent.xhci_hub_depth >= 5) return;
+    const index = reserveDevice() orelse return;
+    const dev = &usb_devices[index];
+    const ctrl = &controllers[parent.ctrl_idx];
+    const ok = if (ctrl.ctrl_type == .xhci) blk: {
+        const shift: u5 = @intCast(@as(u16, parent.xhci_hub_depth) * 4);
+        const route = parent.xhci_route | (@as(u32, @min(hp.port, 15)) << shift);
+        break :blk enumerateXhciHubChild(&xhci_instances[ctrl.inst_idx], parent, hp, dev, route, parent.xhci_hub_depth + 1);
+    } else blk: {
+        dev.* = .{};
+        dev.id = allocateUsbDeviceId();
+        setControlContext(parent);
+        current_uhci_low_speed = hp.speed == .low;
+        break :blk device.enumerateDevice(parent.ctrl_idx, hp.port - 1, hp.speed == .low, hp.speed, dev, @intCast(index + 1), cfn, false);
+    };
+    if (!ok) {
+        dev.active = false;
+        return;
+    }
+    dev.parent_id = parent.id;
+    dev.parent_port = hp.port;
+    finishEnumeration(index, ctrl, live);
+    if (live and dev.dev_type == .hub) enumerateHub(dev, true);
 }
 
 fn enumerateXhciHubChild(
@@ -929,7 +876,7 @@ fn configureXhciDeviceEndpoints(x: *xhci.XhciController, dev: *device.UsbDevice)
     var prior_idx: usize = 0;
     while (prior_idx < usb_device_count) : (prior_idx += 1) {
         const prior = &usb_devices[prior_idx];
-        if (prior != dev and prior.active and prior.xhci_intr_configured and
+        if (prior != dev and prior.active and prior.id == dev.id and prior.xhci_intr_configured and
             prior.xhci_slot_idx == dev.xhci_slot_idx and prior.xhci_slot_id == dev.xhci_slot_id and
             prior.addr == dev.addr and prior.ep_in == dev.ep_in)
         {
@@ -1202,9 +1149,230 @@ fn onXhciTransfer(slot_id: u8, dci: u8, rem_bytes: u32, comp_code: u32) void {
     }
 }
 
+const config = @import("config");
+const wifi = @import("rtl8188eu.zig");
+
+fn quiesce(ctrl: *UsbController) ?u32 {
+    return switch (ctrl.ctrl_type) {
+        .uhci => if (uhci_instances[ctrl.inst_idx].pauseSchedule()) |cmd| cmd else null,
+        .ehci => ehci_instances[ctrl.inst_idx].pauseSchedule(),
+        else => 0,
+    };
+}
+
+fn relinkAndResume(ctrl: *UsbController, c_idx: u8, command: u32) void {
+    switch (ctrl.ctrl_type) {
+        .uhci => {
+            const u = &uhci_instances[ctrl.inst_idx];
+            relinkUhciControllerSchedule(u, c_idx);
+            u.resumeSchedule(@intCast(command));
+        },
+        .ehci => {
+            const e = &ehci_instances[ctrl.inst_idx];
+            relinkEhciControllerSchedule(e, c_idx);
+            e.resumeSchedule(command);
+        },
+        else => {},
+    }
+}
+
+fn detachDevice(dev: *UsbDevice, ctrl: *UsbController) bool {
+    const id = dev.id;
+    // Disable children first. Each xHCI slot may still be doing DMA.
+    for (usb_devices[0..usb_device_count]) |*child| {
+        if (child.active and child.parent_id == id and !detachDevice(child, ctrl)) return false;
+    }
+    if (ctrl.ctrl_type == .xhci and !xhci_instances[ctrl.inst_idx].releaseSlot(dev.xhci_slot_id))
+        return false;
+
+    hid_core.unregisterDevice(id);
+    storage.disconnect(id);
+    serial_mod.ftdi.disconnect(id);
+    hidpp.disconnect(id);
+    @import("../bluetooth/btusb.zig").disconnect(id);
+    if (config.features.usb_wifi) wifi.disconnect(id);
+
+    for (usb_devices[0..usb_device_count]) |*iface| {
+        if (iface.active and iface.id == id) iface.active = false;
+    }
+    serial.serialWrite("[USB] Disconnected ID ");
+    serial.serialWriteDec(id);
+    serial.serialWrite("\n");
+    return true;
+}
+
+fn detachTree(dev: *UsbDevice, ctrl: *UsbController, c_idx: u8) bool {
+    const command = quiesce(ctrl) orelse return false;
+    defer relinkAndResume(ctrl, c_idx, command);
+    return detachDevice(dev, ctrl);
+}
+
+fn findRootDevice(c_idx: u8, port_num: u8) ?*UsbDevice {
+    for (usb_devices[0..usb_device_count]) |*dev| {
+        if (dev.active and dev.ctrl_idx == c_idx and dev.port == port_num and dev.parent_id == 0) return dev;
+    }
+    return null;
+}
+
+fn bindNewDevices(ctrl: *UsbController, c_idx: u8) void {
+    if (quiesce(ctrl)) |command| {
+        relinkAndResume(ctrl, c_idx, command);
+    } else {
+        ctrl.schedule_dirty = true;
+    }
+    _ = storage.init();
+    if (config.features.usb_wifi and !wifi.initialized) {
+        for (usb_devices[0..usb_device_count]) |*dev| {
+            if (dev.active and dev.dev_type == .wifi and wifi.init(dev)) {
+                @import("../../net/mod.zig").refreshUsbNic();
+                break;
+            }
+        }
+    }
+}
+
+fn pollRootPorts() void {
+    for (controllers[0..controller_count], 0..) |*ctrl, i| {
+        const c_idx: u8 = @intCast(i);
+        if (ctrl.schedule_dirty) {
+            const command = quiesce(ctrl) orelse continue;
+            relinkAndResume(ctrl, c_idx, command);
+            ctrl.schedule_dirty = false;
+        }
+        for (0..ctrl.num_ports) |port_idx| {
+            const p: u8 = @intCast(port_idx);
+            var connected: bool = undefined;
+            var changed: bool = undefined;
+            switch (ctrl.ctrl_type) {
+                .uhci => {
+                    const state = uhci_instances[ctrl.inst_idx].samplePort(p) orelse continue;
+                    connected = state.connected;
+                    changed = state.changed;
+                },
+                .ehci => {
+                    const state = ehci_instances[ctrl.inst_idx].samplePort(p) orelse continue;
+                    connected = state.connected;
+                    changed = state.changed;
+                },
+                .xhci => {
+                    const state = xhci_instances[ctrl.inst_idx].samplePort(p) orelse continue;
+                    connected = state.connected;
+                    changed = state.changed;
+                },
+                else => continue,
+            }
+
+            const port_status = &ctrl.ports[p];
+            const bit = @as(u32, 1) << @as(u5, @intCast(p));
+            if (changed) ctrl.port_changes |= bit;
+            const connection_changed = (ctrl.port_changes & bit) != 0;
+            if (findRootDevice(c_idx, p + 1)) |dev| {
+                if (connected and !connection_changed) continue;
+                if (!detachTree(dev, ctrl, c_idx)) continue;
+                port_status.connected = false;
+                port_status.enabled = false;
+                port_status.device_desc = "No device";
+            } else if (connection_changed or !connected) {
+                port_status.connected = false;
+                port_status.enabled = false;
+                port_status.device_desc = "No device";
+            }
+            ctrl.port_changes &= ~bit;
+
+            const stable = (ctrl.port_debounce & bit) != 0;
+            if (!connected or changed or port_status.connected) {
+                if (connected and changed) {
+                    ctrl.port_debounce |= bit;
+                } else {
+                    ctrl.port_debounce &= ~bit;
+                }
+                continue;
+            }
+            ctrl.port_debounce |= bit;
+            if (!stable) continue;
+
+            // Leave the port pending if the table is full.
+            if (!hasDeviceSpace()) continue;
+            switch (ctrl.ctrl_type) {
+                .uhci => {
+                    const u = &uhci_instances[ctrl.inst_idx];
+                    u.checkPort(p);
+                    port_status.* = u.ports[p];
+                },
+                .ehci => {
+                    const e = &ehci_instances[ctrl.inst_idx];
+                    e.checkPort(p);
+                    port_status.* = e.ports[p];
+                },
+                .xhci => {
+                    const x = &xhci_instances[ctrl.inst_idx];
+                    x.checkPort(p);
+                    port_status.* = x.ports[p];
+                },
+                else => unreachable,
+            }
+            if (port_status.connected and port_status.enabled and enumerateRootPort(c_idx, p, true))
+                bindNewDevices(ctrl, c_idx);
+            return;
+        }
+    }
+}
+
+fn pollHubPorts() void {
+    for (usb_devices[0..usb_device_count]) |*parent| {
+        if (!parent.active or parent.hub_port_count == 0) continue;
+        const ctrl = &controllers[parent.ctrl_idx];
+        const cfn = hubControl(ctrl) orelse continue;
+        for (1..@as(usize, parent.hub_port_count) + 1) |p| {
+            const port_num: u8 = @intCast(p);
+            setControlContext(parent);
+            const status = hub.readPort(parent.addr, parent.ep0_max_packet, cfn, port_num) orelse continue;
+            const connected = (status.status & 1) != 0;
+            const changed = (status.change & 1) != 0;
+            var child: ?*UsbDevice = null;
+            for (usb_devices[0..usb_device_count]) |*dev| {
+                if (dev.active and dev.parent_id == parent.id and dev.parent_port == port_num) {
+                    child = dev;
+                    break;
+                }
+            }
+            if (child) |dev| {
+                if (connected and !changed) continue;
+                if (!detachTree(dev, ctrl, parent.ctrl_idx)) continue;
+            }
+            if (changed) {
+                const clear = hub.makeClearPortFeaturePacket(port_num, hub.PORT_FEAT_C_CONNECTION);
+                if (!cfn(parent.addr, parent.ep0_max_packet, &clear, null, null)) continue;
+            }
+            const bit = @as(u8, 1) << @as(u3, @intCast(p - 1));
+            if (!connected or changed) {
+                parent.hub_attempted &= ~bit;
+                if (!connected) parent.hub_debounce &= ~bit;
+            }
+            if (!connected or parent.hub_attempted & bit != 0) continue;
+            const stable = parent.hub_debounce & bit != 0;
+            parent.hub_debounce |= bit;
+            if (!stable or changed) continue;
+            if (!hasDeviceSpace()) continue;
+            parent.hub_attempted |= bit;
+            setControlContext(parent);
+            if (hub.resetDownstreamPort(parent.addr, parent.ep0_max_packet, cfn, port_num)) |info| {
+                var hp = info;
+                if (hp.connected and hp.enabled) {
+                    attachHubChild(parent, &hp, cfn, true);
+                    bindNewDevices(ctrl, parent.ctrl_idx);
+                }
+            }
+            return;
+        }
+    }
+}
+
+var next_root_poll: u64 = 0;
+var next_hub_poll: u64 = 0;
 var in_usb_poll = false;
 
-// Asynchronous, non-blocking polling hook
+// Deferred polling hook. Port resets and enumeration can wait for hardware.
 pub fn poll() void {
     if (!initialized) return;
     if (in_usb_poll) return;
@@ -1218,6 +1386,7 @@ pub fn poll() void {
         if (dev.ctrl_idx >= controller_count) continue;
 
         const ctrl = &controllers[dev.ctrl_idx];
+        if (!dev.periodic_linked) continue;
         switch (ctrl.ctrl_type) {
             .uhci => {
                 // Check if Active bit (bit 23) has cleared on the interrupt TD
@@ -1229,7 +1398,7 @@ pub fn poll() void {
                     // phase is desynchronised.
                     const had_nak = (st & uhci.TD_CTRL_NAK) != 0;
                     const had_error = (st & (uhci.TD_CTRL_STALL | uhci.TD_CTRL_BABBLE |
-                        uhci.TD_CTRL_TIMEOUT | uhci.TD_CTRL_DATA_ERR)) != 0;
+                        uhci.TD_CTRL_TIMEOUT | uhci.TD_CTRL_DATA_ERR | uhci.TD_CTRL_BITSTUFF)) != 0;
                     if (!had_nak and !had_error) {
                         const act_len_field = st & 0x7FF;
                         const actual_len: usize = if (act_len_field == 0x7FF) 0 else @as(usize, @intCast(act_len_field + 1));
@@ -1293,8 +1462,17 @@ pub fn poll() void {
         x.pollEvents(onXhciTransfer);
     }
 
-    // A device that is on an xHCI port only appears while the controller
-    // is polled, so the class drivers get their chance here as well.
+    const now = timer.tickCount();
+    if (now >= next_root_poll) {
+        pollRootPorts();
+        next_root_poll = timer.tickCount() + 10; // 100 ms
+    }
+    if (now >= next_hub_poll) {
+        pollHubPorts();
+        next_hub_poll = timer.tickCount() + 25; // 250 ms
+    }
+
+    // Probe class drivers after enumeration.
     serial_mod.ftdi.poll();
     hidpp.poll();
     // A keyboard that never delivers a report is switched to the boot
@@ -1380,7 +1558,7 @@ pub fn printUsbStatus(writeFn: *const fn (s: []const u8) void, writeDecFn: *cons
     }
 
     writeFn("=== Connected USB Devices (HID & Peripherals) ===\n\n");
-    if (usb_device_count == 0) {
+    if (activeDeviceCount() == 0) {
         writeFn("  No active USB devices registered.\n");
     } else {
         var d_idx: usize = 0;

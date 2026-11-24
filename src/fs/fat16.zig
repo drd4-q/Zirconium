@@ -512,7 +512,7 @@ fn writeDirEntry(slot: DirSlot, name: []const u8, attributes: u8, first_cluster:
     var short_ext: [3]u8 = undefined;
     toShortName(name, &short_name, &short_ext);
     @memcpy(buf[o..][0..8], &short_name);
-    @memcpy(buf[o + 8..][0..3], &short_ext);
+    @memcpy(buf[o + 8 ..][0..3], &short_ext);
     buf[o + 11] = attributes;
     buf[o + 20] = @intCast(first_cluster & 0xFF);
     buf[o + 21] = @intCast((first_cluster >> 8) & 0xFF);
@@ -1270,6 +1270,7 @@ fn mountFs() bool {
 
     if (vfs.mount("fat16", "/mnt/disk", &fs)) {
         fs_mounted = true;
+        if (fat_dev) |dev| dev.retained = true;
         serial.serialWrite("[FAT16] Auto-mounted at /mnt/disk\n");
         vga.setColor(.green, .black);
         vga.write("  [FAT16] Auto-mounted at /mnt/disk\n");

@@ -51,7 +51,7 @@ pub const PciDevice = struct {
         if (index >= self.bars.len) return null;
         const raw = self.bars[index];
         if (raw == 0) return null;
-        // Bit 0 clear means memory; bit 1 clear means 32 bit.
+        // Bit 0 clear means memory; bits 2:1 specify its address width.
         if (raw & 1 != 0) return null;
         const low = raw & 0xFFFF_FFF0;
 
@@ -73,9 +73,7 @@ pub const PciDevice = struct {
         if (index >= self.bars.len) return false;
         const raw = self.bars[index];
         if (raw == 0 or raw & 1 != 0) return false;
-        // Bits 3:2 of a 32 bit memory BAR: 01 means prefetchable.
-        if (raw & 0x6 == 0x4) return true;
-        return (raw & 0xC) == 0x4;
+        return (raw & (1 << 3)) != 0;
     }
 };
 
@@ -88,19 +86,33 @@ pub var device_count: usize = 0;
 pub var scan_complete: bool = false;
 
 fn outb(p: u16, v: u8) void {
-    asm volatile ("outb %%al, %%dx" : : [val] "{al}" (v), [port] "{dx}" (p));
+    asm volatile ("outb %%al, %%dx"
+        :
+        : [val] "{al}" (v),
+          [port] "{dx}" (p),
+    );
 }
 
 fn outl(p: u16, v: u32) void {
-    asm volatile ("outl %%eax, %%dx" : : [val] "{eax}" (v), [port] "{dx}" (p));
+    asm volatile ("outl %%eax, %%dx"
+        :
+        : [val] "{eax}" (v),
+          [port] "{dx}" (p),
+    );
 }
 
 fn inb(p: u16) u8 {
-    return asm volatile ("inb %%dx, %%al" : [result] "={al}" (-> u8), : [port] "{dx}" (p));
+    return asm volatile ("inb %%dx, %%al"
+        : [result] "={al}" (-> u8),
+        : [port] "{dx}" (p),
+    );
 }
 
 fn inl(p: u16) u32 {
-    return asm volatile ("inl %%dx, %%eax" : [result] "={eax}" (-> u32), : [port] "{dx}" (p));
+    return asm volatile ("inl %%dx, %%eax"
+        : [result] "={eax}" (-> u32),
+        : [port] "{dx}" (p),
+    );
 }
 
 pub fn readConfig(bus: u8, dev: u8, func: u8, reg: u8) u32 {
@@ -215,8 +227,9 @@ pub fn scan() void {
 }
 
 pub fn enableBusMaster(bus: u8, dev: u8, func: u8) void {
-    const v08 = readConfig(bus, dev, func, 0x04);
-    writeConfig(bus, dev, func, 0x04, v08 | (1 << 2) | (1 << 1) | 1);
+    // The upper half of this dword is PCI Status and contains W1C bits.
+    const command: u16 = @truncate(readConfig(bus, dev, func, 0x04));
+    writeConfig(bus, dev, func, 0x04, command | 0x07);
 }
 
 pub fn findDevice(vendor: u16, dev_id: u16) ?*PciDevice {

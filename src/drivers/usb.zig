@@ -68,10 +68,11 @@ fn syncState() void {
     while (i < controller_count) : (i += 1) {
         controllers[i] = mod.controllers[i];
     }
-    usb_device_count = mod.usb_device_count;
-    var j: usize = 0;
-    while (j < usb_device_count) : (j += 1) {
-        usb_devices[j] = mod.usb_devices[j];
+    usb_device_count = 0;
+    for (mod.usb_devices[0..mod.usb_device_count]) |*dev| {
+        if (!dev.active) continue;
+        usb_devices[usb_device_count] = dev.*;
+        usb_device_count += 1;
     }
 }
 

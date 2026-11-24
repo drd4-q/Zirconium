@@ -6,6 +6,7 @@ const blockdev = @import("blockdev.zig");
 pub const MAX_PARTITIONS: usize = 8;
 
 pub const Partition = struct {
+    online: bool,
     parent_dev: *blockdev.BlockDevice,
     start_lba: u64,
     sector_count: u64,
@@ -54,7 +55,7 @@ fn totalPartSectors(dev: *blockdev.BlockDevice) u64 {
 fn getPartitionFromDev(dev: *blockdev.BlockDevice) ?*Partition {
     var i: usize = 0;
     while (i < partition_count) : (i += 1) {
-        if (&partitions[i].block_dev == dev) return &partitions[i];
+        if (partitions[i].online and &partitions[i].block_dev == dev) return &partitions[i];
     }
     return null;
 }
@@ -63,14 +64,18 @@ fn registerPartition(parent: *blockdev.BlockDevice, start_lba: u64, count: u64, 
     const parent_sectors = parent.totalSectorsFn(parent);
     if (count == 0 or start_lba >= parent_sectors) return;
     if (count > parent_sectors - start_lba) return;
-    var existing: usize = 0;
-    while (existing < partition_count) : (existing += 1) {
-        const p = &partitions[existing];
+    var index = partition_count;
+    for (partitions[0..partition_count], 0..) |*p, i| {
+        if (!p.online) {
+            if (!p.block_dev.retained) index = i;
+            continue;
+        }
         if (p.parent_dev == parent and p.start_lba == start_lba and p.sector_count == count) return;
     }
-    if (partition_count >= MAX_PARTITIONS) return;
+    if (index == MAX_PARTITIONS) return;
 
-    const p = &partitions[partition_count];
+    const p = &partitions[index];
+    p.online = true;
     p.parent_dev = parent;
     p.start_lba = start_lba;
     p.sector_count = count;
@@ -82,6 +87,7 @@ fn registerPartition(parent: *blockdev.BlockDevice, start_lba: u64, count: u64, 
     p.block_dev.name[p_len] = 'p';
     p.block_dev.name[p_len + 1] = @intCast('1' + part_num);
     p.block_dev.sector_size = 512;
+    p.block_dev.retained = false;
     p.block_dev.readFn = readPartSector;
     p.block_dev.writeFn = writePartSector;
     p.block_dev.totalSectorsFn = totalPartSectors;
@@ -98,7 +104,20 @@ fn registerPartition(parent: *blockdev.BlockDevice, start_lba: u64, count: u64, 
     port.serialWriteDec(count * 512 / (1024 * 1024));
     port.serialWrite(" MB)\n");
 
-    partition_count += 1;
+    if (index == partition_count) partition_count += 1;
+}
+
+/// Remove the parent's partitions from discovery and report whether a
+/// filesystem still references a partition backed by this device.
+pub fn disconnect(parent: *blockdev.BlockDevice) bool {
+    var retained = false;
+    for (partitions[0..partition_count]) |*entry| {
+        if (!entry.online or entry.parent_dev != parent) continue;
+        blockdev.unregister(&entry.block_dev);
+        entry.online = false;
+        retained = retained or entry.block_dev.retained;
+    }
+    return retained;
 }
 
 pub fn scanAll() void {

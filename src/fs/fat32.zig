@@ -851,6 +851,7 @@ fn mountFs(fs_name: []const u8, mount_point: []const u8) bool {
     fs.mount_point_len = @min(mount_point.len, fs.mount_point.len);
     if (!vfs.mount("fat32", mount_point, &fs)) return false;
     fs_mounted = true;
+    if (fat_dev) |dev| dev.retained = true;
     mount_point_len = @min(mount_point.len, mount_point_buf.len);
     @memcpy(mount_point_buf[0..mount_point_len], mount_point[0..mount_point_len]);
     serial.serialWrite("[FAT32] Mounted at ");

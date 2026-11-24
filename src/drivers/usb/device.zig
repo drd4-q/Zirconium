@@ -56,6 +56,12 @@ pub const UsbDevice = struct {
     prev_report: [64]u8 = @splat(0),
     packet_count: u32 = 0,
     caps_lock: bool = false,
+    parent_id: u32 = 0,
+    parent_port: u8 = 0,
+    hub_port_count: u8 = 0,
+    hub_attempted: u8 = 0,
+    hub_debounce: u8 = 0,
+    periodic_linked: bool = false,
     xhci_slot_id: u8 = 0,
     xhci_slot_idx: u8 = 0,
     // Topology used to address an xHCI device below an external hub.

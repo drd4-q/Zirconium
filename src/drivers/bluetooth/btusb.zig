@@ -37,6 +37,7 @@ const EVENT_QUEUE_SIZE: usize = 16;
 
 /// One Bluetooth USB controller.
 pub const Adapter = struct {
+    active: bool = false,
     /// The USB device the controller lives on.
     dev: *device.UsbDevice = undefined,
     /// The interface number that carries the HCI endpoints.
@@ -66,7 +67,7 @@ pub const Adapter = struct {
 
 pub const MAX_ADAPTERS: usize = 4;
 
-pub var adapters: [MAX_ADAPTERS]Adapter = undefined;
+pub var adapters: [MAX_ADAPTERS]Adapter = @splat(.{});
 pub var adapter_count: usize = 0;
 
 /// Look for a Bluetooth USB device and bind to it.
@@ -82,7 +83,17 @@ pub fn probe() bool {
         const iface = findBluetoothInterface(dev) orelse continue;
         if (adapter_count >= MAX_ADAPTERS) break;
 
-        var adapter = Adapter{};
+        var available: ?*Adapter = null;
+        for (&adapters) |*candidate| {
+            if (!candidate.active) {
+                if (available == null) available = candidate;
+            } else if (candidate.dev == dev) {
+                available = null;
+                break;
+            }
+        }
+        const adapter = available orelse continue;
+        adapter.* = .{};
         adapter.dev = dev;
         adapter.interface_num = iface.interface_num;
 
@@ -127,19 +138,21 @@ pub fn probe() bool {
 
         // The controller owns the interrupt endpoint from now on: the
         // events are HCI events, not HID reports.
+        adapter.active = true;
         dev.intr_complete = onInterrupt;
 
         const transport = hci.Transport{
-            .ctx = @ptrCast(&adapter),
+            .ctx = @ptrCast(adapter),
             .send = sendCommand,
             .recv = recvEvent,
         };
         if (!adapter.controller.init(transport)) {
+            adapter.active = false;
+            dev.intr_complete = null;
             serial.serialWrite("[BTUSB] Controller did not come up\n");
             continue;
         }
 
-        adapters[adapter_count] = adapter;
         adapter_count += 1;
         return true;
     }
@@ -202,10 +215,8 @@ fn onInterrupt(dev: *device.UsbDevice, len: usize) void {
     if (len == 0 or len > dev.report_buf.len) return;
 
     // Find the adapter that owns this device.
-    var i: usize = 0;
-    while (i < adapter_count) : (i += 1) {
-        const adapter = &adapters[i];
-        if (adapter.dev != dev) continue;
+    for (&adapters) |*adapter| {
+        if (!adapter.active or adapter.dev != dev) continue;
 
         if (adapter.event_count == EVENT_QUEUE_SIZE) {
             // The queue is full: drop the oldest event, exactly like a
@@ -227,9 +238,8 @@ fn onInterrupt(dev: *device.UsbDevice, len: usize) void {
 
 /// Read the pending events of every controller.
 pub fn poll() void {
-    var i: usize = 0;
-    while (i < adapter_count) : (i += 1) {
-        adapters[i].controller.poll();
+    for (&adapters) |*adapter| {
+        if (adapter.active) adapter.controller.poll();
     }
 }
 
@@ -240,6 +250,20 @@ pub fn controllerCount() usize {
 
 /// The controller of one adapter.
 pub fn controller(index: usize) ?*hci.Controller {
-    if (index >= adapter_count) return null;
-    return &adapters[index].controller;
+    var remaining = index;
+    for (&adapters) |*adapter| {
+        if (!adapter.active) continue;
+        if (remaining == 0) return &adapter.controller;
+        remaining -= 1;
+    }
+    return null;
+}
+
+pub fn disconnect(id: u32) void {
+    for (&adapters) |*adapter| {
+        if (!adapter.active or adapter.dev.id != id) continue;
+        adapter.dev.intr_complete = null;
+        adapter.active = false;
+        adapter_count -= 1;
+    }
 }

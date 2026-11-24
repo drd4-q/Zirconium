@@ -32,7 +32,11 @@ pub const TD_CTRL_STALL: u32 = 1 << 22;
 pub const TD_CTRL_BABBLE: u32 = 1 << 20;
 pub const TD_CTRL_NAK: u32 = 1 << 19;
 pub const TD_CTRL_TIMEOUT: u32 = 1 << 18;
-pub const TD_CTRL_DATA_ERR: u32 = 1 << 17;
+pub const TD_CTRL_BITSTUFF: u32 = 1 << 17;
+pub const TD_CTRL_DATA_ERR: u32 = 1 << 21;
+
+const PORT_RW_BITS: u16 = 0x1244; // Suspend, Reset, Resume Detect, Port Enable
+const PORT_CHANGE_BITS: u16 = 0x080A; // Overcurrent, enable and connection changes
 
 inline fn inb(port: u16) u8 {
     return asm volatile ("inb %%dx, %%al"
@@ -244,54 +248,80 @@ pub const UhciController = struct {
         self.dma_pool.deinit();
     }
 
+    pub fn pauseSchedule(self: *UhciController) ?u16 {
+        const command = inw(self.io_base);
+        outw(self.io_base, command & ~@as(u16, 1));
+        for (0..10) |_| {
+            if ((inw(self.io_base + 2) & (1 << 5)) != 0) return command;
+            spinDelayMs(1);
+        }
+        self.resumeSchedule(command);
+        return null;
+    }
+
+    pub fn resumeSchedule(self: *UhciController, command: u16) void {
+        outw(self.io_base, command);
+    }
+
+    pub fn samplePort(self: *UhciController, p: u8) ?struct { connected: bool, changed: bool } {
+        const reg = self.io_base + 0x10 + (@as(u16, p) * 2);
+        const status = inw(reg);
+        if (status == ~@as(u16, 0)) return null;
+        const changed = (status & 2) != 0;
+        const changes = status & PORT_CHANGE_BITS;
+        if (changes != 0) outw(reg, (status & PORT_RW_BITS) | changes);
+        return .{ .connected = (status & 1) != 0, .changed = changed };
+    }
+
     pub fn checkPorts(self: *UhciController) void {
-        var p: u8 = 0;
-        while (p < self.num_ports) : (p += 1) {
-            const port_reg = self.io_base + 0x10 + (@as(u16, p) * 2);
-            var status = inw(port_reg);
-            const connected = (status & 0x01) != 0;
+        for (0..self.num_ports) |p| self.checkPort(@intCast(p));
+    }
 
-            if (connected) {
-                // Clear connect status change
-                if ((status & 0x02) != 0) {
-                    outw(port_reg, status | 0x02);
-                }
+    pub fn checkPort(self: *UhciController, p: u8) void {
+        const port_reg = self.io_base + 0x10 + (@as(u16, p) * 2);
+        var status = inw(port_reg);
+        const connected = (status & 0x01) != 0;
 
-                // Port Reset: assert reset (bit 9), wait 50ms, deassert, re-enable port
-                outw(port_reg, 0x0204);
-                spinDelayMs(50);
-                outw(port_reg, 0x0004);
-                spinDelayMs(20);
-
-                // Ensure port is enabled
-                status = inw(port_reg);
-                if ((status & 0x04) == 0) {
-                    outw(port_reg, status | 0x04);
-                    spinDelayMs(10);
-                    status = inw(port_reg);
-                }
-
-                const enabled = (status & 0x04) != 0;
-                const low_speed = (status & 0x0100) != 0;
-
-                self.ports[p] = .{
-                    .port = p + 1,
-                    .connected = true,
-                    .enabled = enabled,
-                    .powered = false, // UHCI has no software VBUS/PP bit
-                    .speed = if (low_speed) "Low-Speed (1.5 Mbps)" else "Full-Speed (12 Mbps)",
-                    .device_desc = if (low_speed) "USB HID (Keyboard/Mouse)" else "USB Full-Speed Device",
-                };
-            } else {
-                self.ports[p] = .{
-                    .port = p + 1,
-                    .connected = false,
-                    .enabled = false,
-                    .powered = false, // UHCI has no software VBUS/PP bit
-                    .speed = "Full-Speed (12 Mbps)",
-                    .device_desc = "No device",
-                };
+        if (connected) {
+            // Clear connect status change
+            if ((status & 0x02) != 0) {
+                outw(port_reg, (status & PORT_RW_BITS) | 0x02);
             }
+
+            // Port Reset: assert reset (bit 9), wait 50ms, deassert, re-enable port
+            outw(port_reg, 0x0204);
+            spinDelayMs(50);
+            outw(port_reg, 0x0004);
+            spinDelayMs(20);
+
+            // Ensure port is enabled
+            status = inw(port_reg);
+            if ((status & 0x04) == 0) {
+                outw(port_reg, (status & PORT_RW_BITS) | 0x04);
+                spinDelayMs(10);
+                status = inw(port_reg);
+            }
+
+            const enabled = (status & 0x04) != 0;
+            const low_speed = (status & 0x0100) != 0;
+
+            self.ports[p] = .{
+                .port = p + 1,
+                .connected = (status & 1) != 0,
+                .enabled = enabled,
+                .powered = false, // UHCI has no software VBUS/PP bit
+                .speed = if (low_speed) "Low-Speed (1.5 Mbps)" else "Full-Speed (12 Mbps)",
+                .device_desc = if (low_speed) "USB HID (Keyboard/Mouse)" else "USB Full-Speed Device",
+            };
+        } else {
+            self.ports[p] = .{
+                .port = p + 1,
+                .connected = false,
+                .enabled = false,
+                .powered = false, // UHCI has no software VBUS/PP bit
+                .speed = "Full-Speed (12 Mbps)",
+                .device_desc = "No device",
+            };
         }
     }
 
@@ -305,7 +335,7 @@ pub const UhciController = struct {
 
         var status = inw(port_reg);
         if ((status & 0x04) == 0) {
-            outw(port_reg, status | 0x04);
+            outw(port_reg, (status & PORT_RW_BITS) | 0x04);
             spinDelayMs(10);
             status = inw(port_reg);
         }

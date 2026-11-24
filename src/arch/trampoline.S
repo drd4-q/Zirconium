@@ -63,7 +63,8 @@ trampoline_pm32:
 
     # Enable paging: PG=1 | PE=1
     movl %cr0, %eax
-    orl  $0x80000001, %eax
+    andl $~(1 << 2), %eax
+    orl  $((1 << 31) | (1 << 1) | 1), %eax
     movl %eax, %cr0
 
     # Long mode via the local 64-bit code selector 0x18
@@ -91,7 +92,6 @@ trampoline64:
     # Per-AP kernel stack (from boot param)
     movq trampoline_stack_cell(%rip), %rsp
     andq $-16, %rsp
-    subq $8, %rsp
 
     # Kernel page tables
     movq trampoline_pml4_cell(%rip), %rax

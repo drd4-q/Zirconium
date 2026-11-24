@@ -8,6 +8,8 @@ pub const BlockDevice = struct {
     totalSectorsFn: *const fn (self: *BlockDevice) u64,
     name: [32]u8,
     sector_size: usize = SECTOR_SIZE,
+    // A mounted filesystem can retain this pointer after device removal.
+    retained: bool = false,
 };
 
 pub var devices: [8]*BlockDevice = undefined;
@@ -17,6 +19,15 @@ pub fn register(dev: *BlockDevice) void {
     if (device_count < 8) {
         devices[device_count] = dev;
         device_count += 1;
+    }
+}
+
+pub fn unregister(dev: *BlockDevice) void {
+    for (devices[0..device_count], 0..) |entry, i| {
+        if (entry != dev) continue;
+        for (i + 1..device_count) |j| devices[j - 1] = devices[j];
+        device_count -= 1;
+        return;
     }
 }
 

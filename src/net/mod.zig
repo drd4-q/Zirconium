@@ -49,7 +49,14 @@ pub fn hasNic() bool {
 /// selection when no built-in NIC claimed the bus; do not displace a working
 /// e1000/RTL8169 device.
 pub fn refreshUsbNic() void {
-    if (!rtl8188eu.initialized or active_nic != .none) return;
+    if (!rtl8188eu.initialized) {
+        if (active_nic == .usb_wifi) {
+            active_nic = .none;
+            arp_cache.init();
+        }
+        return;
+    }
+    if (active_nic != .none) return;
     active_nic = .usb_wifi;
     @memcpy(&our_mac, &rtl8188eu.mac);
     arp_cache.init();

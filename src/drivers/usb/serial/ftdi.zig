@@ -231,6 +231,20 @@ pub var initialized: bool = false;
 /// This is Linux's `ftdi_probe()` reduced to what the kernel needs: find
 /// the device, reset the chip, program the line and let the caller talk to
 /// it.
+pub fn disconnect(id: u32) void {
+    var i: usize = 0;
+    while (i < port_count) {
+        const entry = &ports[i];
+        if (entry.dev.id != id) {
+            i += 1;
+            continue;
+        }
+        port_count -= 1;
+        entry.* = ports[port_count];
+    }
+    initialized = port_count != 0;
+}
+
 pub fn probe() bool {
     var i: usize = 0;
     while (i < usb.usb_device_count) : (i += 1) {

@@ -65,6 +65,20 @@ pub var initialized: bool = false;
 ///
 /// This is Linux's `hidpp_probe()`: the receiver is a HID device whose
 /// reports use the HID++ protocol instead of the ordinary boot protocol.
+pub fn disconnect(id: u32) void {
+    var i: usize = 0;
+    while (i < receiver_count) {
+        const entry = &receivers[i];
+        if (entry.dev.id != id) {
+            i += 1;
+            continue;
+        }
+        receiver_count -= 1;
+        entry.* = receivers[receiver_count];
+    }
+    initialized = receiver_count != 0;
+}
+
 pub fn probe() bool {
     var i: usize = 0;
     while (i < usb.usb_device_count) : (i += 1) {
@@ -172,7 +186,7 @@ pub fn queryFeature(receiver_index: usize, device_index: u8, feature_id: u16) bo
     // the report.
     var out: [proto.SHORT_LENGTH + 1]u8 = @splat(0);
     out[0] = proto.REPORT_ID_SHORT;
-    @memcpy(out[1..1 + len], buf[0..len]);
+    @memcpy(out[1 .. 1 + len], buf[0..len]);
     return sendReport(receiver.dev, &out);
 }
 
@@ -188,7 +202,7 @@ pub fn setLeds(receiver_index: usize, device_index: u8, leds: u8) bool {
 
     var out: [proto.SHORT_LENGTH + 1]u8 = @splat(0);
     out[0] = proto.REPORT_ID_SHORT;
-    @memcpy(out[1..1 + len], buf[0..len]);
+    @memcpy(out[1 .. 1 + len], buf[0..len]);
     return sendReport(receiver.dev, &out);
 }
 

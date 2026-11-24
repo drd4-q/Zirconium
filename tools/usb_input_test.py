@@ -7,7 +7,7 @@ then require the kernel's opt-in serial trace to contain both a raw report and
 decoded ``keyboard.pushKey()`` values.
 
 Usage:
-    python3 tools/usb_input_test.py [uhci|ehci|xhci|xhci-hub|all]
+    python3 tools/usb_input_test.py [uhci|ehci|xhci|xhci-hub|all] [--hotplug]
 """
 from __future__ import annotations
 
@@ -102,7 +102,7 @@ def serial_type(sock: socket.socket, text: str) -> None:
         time.sleep(0.025)
 
 
-def run_profile(profile: str, base_port: int) -> str:
+def run_profile(profile: str, base_port: int, hotplug: bool = False) -> str:
     serial_port = base_port
     qmp_port = base_port + 1
     if profile == "uhci":
@@ -128,6 +128,10 @@ def run_profile(profile: str, base_port: int) -> str:
         ]
     else:
         raise ValueError(profile)
+
+    keyboard = dict(arg.split("=", 1) for arg in devices[-1].split(",")[1:])
+    if hotplug:
+        devices = devices[:-2]
 
     command: List[str] = [
         find_qemu(), "-M", "pc,i8042=off", "-vga", "none",
@@ -174,21 +178,45 @@ def run_profile(profile: str, base_port: int) -> str:
         if "[USB-HID] debug=ON" not in "".join(output):
             raise RuntimeError(f"{profile}: could not enable HID trace")
 
-        for key in ("h", "i", "ret"):
-            qmp.send_key(key)
-            time.sleep(0.35)
+        def wait_for(marker: str, start: int) -> None:
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline:
+                if marker in "".join(output)[start:]:
+                    return
+                time.sleep(0.05)
+            raise RuntimeError(f"{profile}: missing {marker}; serial tail: {''.join(output)[-2500:]}")
 
-        time.sleep(1.0)
+        def qmp_checked(command: str, arguments: dict) -> None:
+            response = qmp.command({"execute": command, "arguments": arguments})
+            if "error" in response:
+                raise RuntimeError(f"{profile}: {command} failed: {response}")
+
+        def assert_keyboard_input(start: int) -> None:
+            for key in ("h", "i", "ret"):
+                qmp.send_key(key)
+                time.sleep(0.35)
+            for marker in (
+                "[USB-HID] keyboard report",
+                "[USB-HID] key=0000000000000068",  # h
+                "[USB-HID] key=0000000000000069",  # i
+                "[USB-HID] key=000000000000000A",  # Enter
+            ):
+                wait_for(marker, start)
+
+        if hotplug:
+            for _ in range(3):
+                start = len("".join(output))
+                qmp_checked("device_add", dict(keyboard, driver="usb-kbd", id="keyboard"))
+                wait_for("[USB] Registered USB Keyboard", start)
+                wait_for("[HID] decode path", start)
+                assert_keyboard_input(start)
+
+                start = len("".join(output))
+                qmp_checked("device_del", {"id": "keyboard"})
+                wait_for("[USB] Disconnected ID ", start)
+        else:
+            assert_keyboard_input(len("".join(output)))
         text = "".join(output)
-        required = (
-            "[USB-HID] keyboard report",
-            "[USB-HID] key=0000000000000068",  # h
-            "[USB-HID] key=0000000000000069",  # i
-            "[USB-HID] key=000000000000000A",  # Enter
-        )
-        missing = [marker for marker in required if marker not in text]
-        if missing:
-            raise RuntimeError(f"{profile}: missing markers: {', '.join(missing)}; serial tail: {text[-2500:]}")
         return text
     finally:
         try:
@@ -207,13 +235,14 @@ def run_profile(profile: str, base_port: int) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("profile", nargs="?", choices=("uhci", "ehci", "xhci", "xhci-hub", "all"), default="all")
+    parser.add_argument("--hotplug", action="store_true", help="attach, use, and detach a keyboard three times after boot")
     args = parser.parse_args()
     profiles = ("uhci", "ehci", "xhci", "xhci-hub") if args.profile == "all" else (args.profile,)
     base_port = 4600 + (os.getpid() % 200) * 4
     try:
         for index, profile in enumerate(profiles):
             print(f"[{profile}] injecting h, i, Enter through usb-kbd ...", flush=True)
-            run_profile(profile, base_port + index * 2)
+            run_profile(profile, base_port + index * 2, args.hotplug)
             print(f"[{profile}] PASS: USB report -> HID decoder -> keyboard ring", flush=True)
     except Exception as exc:
         print(f"[FAIL] {exc}", file=sys.stderr)

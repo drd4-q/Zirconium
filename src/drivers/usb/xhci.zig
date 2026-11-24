@@ -228,7 +228,7 @@ pub const XhciController = struct {
     // layer dropped it" is a log of what the event ring actually contained.
     diag_polls: u32 = 0,
     diag_transfer_events: u32 = 0,
-    diag_logged: [16]u64 = @splat(0),
+    diag_logged: [32]u64 = @splat(0),
     diag_port_change_logged: bool = false,
 
     dma_pool: dma.UsbDmaPool = dma.UsbDmaPool.init(),
@@ -265,7 +265,7 @@ pub const XhciController = struct {
             const event = self.pending_events[index];
             const event_type = (event.control >> 10) & 0x3F;
             const event_slot: u8 = @intCast((event.control >> 24) & 0xFF);
-            const event_dci: u8 = @intCast((event.control >> 16) & 0x3F);
+            const event_dci: u8 = @intCast((event.control >> 16) & 0x1F);
             if (event_type != TRB_TYPE_TRANSFER_EVENT or event_slot != slot_id or event_dci != dci) continue;
 
             // Remove the matching entry while preserving the order of all
@@ -374,7 +374,7 @@ pub const XhciController = struct {
             return false;
         }
         self.max_slots = @intCast(hcs1 & 0xFF);
-        self.num_ports = @intCast(@min((hcs1 >> 24) & 0x7F, 32));
+        self.num_ports = @intCast(@min((hcs1 >> 24) & 0xFF, 32));
 
         serial.serialWrite("[XHCI] CAPLENGTH=");
         serial.serialWriteDec(cap_len);
@@ -716,128 +716,139 @@ pub const XhciController = struct {
         return (portsc & XHCI_PORT_RO) | (portsc & XHCI_PORT_RWS);
     }
 
-    pub fn checkPorts(self: *XhciController) void {
-        var p: u8 = 0;
-        while (p < self.num_ports and p < 32) : (p += 1) {
-            const portsc_addr = self.op_regs + 0x400 + (@as(usize, p) * 0x10);
-            var status = readMmio32(portsc_addr);
+    pub fn samplePort(self: *XhciController, p: u8) ?struct { connected: bool, changed: bool } {
+        const reg = self.op_regs + 0x400 + (@as(usize, p) * 0x10);
+        const status = readMmio32(reg);
+        if (status == ~@as(u32, 0)) return null;
+        const changed = (status & (1 << 17)) != 0;
+        const changes = status & 0x00FE0000;
+        if (changes != 0) writeMmio32(reg, (xhciPortStateToNeutral(status)) | changes);
+        return .{ .connected = (status & 1) != 0, .changed = changed };
+    }
 
+    pub fn checkPorts(self: *XhciController) void {
+        for (0..self.num_ports) |p| self.checkPort(@intCast(p));
+    }
+
+    pub fn checkPort(self: *XhciController, p: u8) void {
+        const portsc_addr = self.op_regs + 0x400 + (@as(usize, p) * 0x10);
+        var status = readMmio32(portsc_addr);
+
+        serial.serialWrite("[XHCI] Port ");
+        serial.serialWriteDec(p + 1);
+        serial.serialWrite(" PORTSC=0x");
+        serial.serialWriteHex(status);
+        serial.serialWrite("\n");
+
+        // Sanity: if MMIO read fails, skip this port
+        if (status == 0xFFFFFFFF) {
             serial.serialWrite("[XHCI] Port ");
             serial.serialWriteDec(p + 1);
-            serial.serialWrite(" PORTSC=0x");
-            serial.serialWriteHex(status);
-            serial.serialWrite("\n");
+            serial.serialWrite(": MMIO read failed, skipping\n");
+            self.ports[p] = .{
+                .port = p + 1,
+                .connected = false,
+                .enabled = false,
+                .powered = false,
+                .speed = "Unknown",
+                .device_desc = "MMIO error",
+            };
+            return;
+        }
 
-            // Sanity: if MMIO read fails, skip this port
-            if (status == 0xFFFFFFFF) {
+        if ((status & (1 << 9)) == 0) {
+            writeMmio32(portsc_addr, xhciPortStateToNeutral(status) | (1 << 9));
+            spinDelayMs(2);
+            status = readMmio32(portsc_addr);
+        }
+
+        const connected = (status & 0x01) != 0;
+
+        if (connected) {
+            // If port is not enabled, perform reset (assert PR bit 4)
+            if ((status & 0x02) == 0) {
                 serial.serialWrite("[XHCI] Port ");
                 serial.serialWriteDec(p + 1);
-                serial.serialWrite(": MMIO read failed, skipping\n");
-                self.ports[p] = .{
-                    .port = p + 1,
-                    .connected = false,
-                    .enabled = false,
-                    .powered = false,
-                    .speed = "Unknown",
-                    .device_desc = "MMIO error",
-                };
-                continue;
-            }
+                serial.serialWrite(": Connected but not enabled, resetting...\n");
 
-            if ((status & (1 << 9)) == 0) {
-                writeMmio32(portsc_addr, xhciPortStateToNeutral(status) | (1 << 9));
-                spinDelayMs(2);
+                // Assert Port Reset (PR bit 4) while preserving neutral state + Port Power (bit 9)
+                const neutral = xhciPortStateToNeutral(status);
+                writeMmio32(portsc_addr, neutral | (1 << 4) | (1 << 9));
+
+                // Wait for Port Reset (PR bit 4) to deassert
+                var reset_wait: u32 = 0;
+                while (reset_wait < 100) : (reset_wait += 1) {
+                    spinDelayMs(1);
+                    status = readMmio32(portsc_addr);
+                    if ((status & (1 << 4)) == 0) break;
+                }
+
+                // Clear Port Reset Change (PRC bit 21) safely WITHOUT setting bit 1 (PED is RW1CS)
+                status = readMmio32(portsc_addr);
+                if ((status & (1 << 21)) != 0) {
+                    writeMmio32(portsc_addr, xhciPortStateToNeutral(status) | (1 << 21));
+                }
+
+                // Recovery delay after reset (USB TRSTRCY = 20ms)
+                spinDelayMs(20);
+
+                // Wait up to 100ms for Port Enabled (PED bit 1) to settle (critical for AMD xHCI!)
+                var pe_wait: u32 = 0;
+                while (pe_wait < 100) : (pe_wait += 1) {
+                    status = readMmio32(portsc_addr);
+                    if ((status & 0x02) != 0) break;
+                    spinDelayMs(1);
+                }
+
+                // Clear any lingering change bits (CSC, PEC, PRC) safely
+                const chg = status & 0x00FE0000;
+                if (chg != 0) {
+                    writeMmio32(portsc_addr, xhciPortStateToNeutral(status) | chg);
+                }
                 status = readMmio32(portsc_addr);
             }
 
-            const connected = (status & 0x01) != 0;
+            const enabled = (status & 0x02) != 0;
+            const speed_code = (status >> 10) & 0x0F;
+            const speed_str: []const u8 = switch (speed_code) {
+                1 => "Full-Speed (12 Mbps)",
+                2 => "Low-Speed (1.5 Mbps)",
+                3 => "High-Speed (480 Mbps)",
+                4 => "SuperSpeed (5 Gbps)",
+                5 => "SuperSpeed+ (10 Gbps)",
+                else => "SuperSpeed (5 Gbps)",
+            };
+            const desc_str: []const u8 = switch (speed_code) {
+                4, 5 => "USB 3.0 SuperSpeed Device",
+                3 => "USB 2.0 High-Speed Device",
+                2 => "USB Low-Speed HID",
+                else => "USB Generic Device",
+            };
 
-            if (connected) {
-                // If port is not enabled, perform reset (assert PR bit 4)
-                if ((status & 0x02) == 0) {
-                    serial.serialWrite("[XHCI] Port ");
-                    serial.serialWriteDec(p + 1);
-                    serial.serialWrite(": Connected but not enabled, resetting...\n");
+            serial.serialWrite("[XHCI] Port ");
+            serial.serialWriteDec(p + 1);
+            serial.serialWrite(": ");
+            serial.serialWrite(if (enabled) "ENABLED, Speed=" else "DISABLED, Speed=");
+            serial.serialWrite(speed_str);
+            serial.serialWrite("\n");
 
-                    // Assert Port Reset (PR bit 4) while preserving neutral state + Port Power (bit 9)
-                    const neutral = xhciPortStateToNeutral(status);
-                    writeMmio32(portsc_addr, neutral | (1 << 4) | (1 << 9));
-
-                    // Wait for Port Reset (PR bit 4) to deassert
-                    var reset_wait: u32 = 0;
-                    while (reset_wait < 100) : (reset_wait += 1) {
-                        spinDelayMs(1);
-                        status = readMmio32(portsc_addr);
-                        if ((status & (1 << 4)) == 0) break;
-                    }
-
-                    // Clear Port Reset Change (PRC bit 21) safely WITHOUT setting bit 1 (PED is RW1CS)
-                    status = readMmio32(portsc_addr);
-                    if ((status & (1 << 21)) != 0) {
-                        writeMmio32(portsc_addr, xhciPortStateToNeutral(status) | (1 << 21));
-                    }
-
-                    // Recovery delay after reset (USB TRSTRCY = 20ms)
-                    spinDelayMs(20);
-
-                    // Wait up to 100ms for Port Enabled (PED bit 1) to settle (critical for AMD xHCI!)
-                    var pe_wait: u32 = 0;
-                    while (pe_wait < 100) : (pe_wait += 1) {
-                        status = readMmio32(portsc_addr);
-                        if ((status & 0x02) != 0) break;
-                        spinDelayMs(1);
-                    }
-
-                    // Clear any lingering change bits (CSC, PEC, PRC) safely
-                    const chg = status & 0x00FE0000;
-                    if (chg != 0) {
-                        writeMmio32(portsc_addr, xhciPortStateToNeutral(status) | chg);
-                    }
-                    status = readMmio32(portsc_addr);
-                }
-
-                const enabled = (status & 0x02) != 0;
-                const speed_code = (status >> 10) & 0x0F;
-                const speed_str: []const u8 = switch (speed_code) {
-                    1 => "Full-Speed (12 Mbps)",
-                    2 => "Low-Speed (1.5 Mbps)",
-                    3 => "High-Speed (480 Mbps)",
-                    4 => "SuperSpeed (5 Gbps)",
-                    5 => "SuperSpeed+ (10 Gbps)",
-                    else => "SuperSpeed (5 Gbps)",
-                };
-                const desc_str: []const u8 = switch (speed_code) {
-                    4, 5 => "USB 3.0 SuperSpeed Device",
-                    3 => "USB 2.0 High-Speed Device",
-                    2 => "USB Low-Speed HID",
-                    else => "USB Generic Device",
-                };
-
-                serial.serialWrite("[XHCI] Port ");
-                serial.serialWriteDec(p + 1);
-                serial.serialWrite(": ");
-                serial.serialWrite(if (enabled) "ENABLED, Speed=" else "DISABLED, Speed=");
-                serial.serialWrite(speed_str);
-                serial.serialWrite("\n");
-
-                self.ports[p] = .{
-                    .port = p + 1,
-                    .connected = true,
-                    .enabled = enabled,
-                    .powered = (status & (1 << 9)) != 0,
-                    .speed = speed_str,
-                    .device_desc = desc_str,
-                };
-            } else {
-                self.ports[p] = .{
-                    .port = p + 1,
-                    .connected = false,
-                    .enabled = false,
-                    .powered = (status & (1 << 9)) != 0,
-                    .speed = "SuperSpeed (5 Gbps)",
-                    .device_desc = "No device",
-                };
-            }
+            self.ports[p] = .{
+                .port = p + 1,
+                .connected = (status & 1) != 0,
+                .enabled = enabled,
+                .powered = (status & (1 << 9)) != 0,
+                .speed = speed_str,
+                .device_desc = desc_str,
+            };
+        } else {
+            self.ports[p] = .{
+                .port = p + 1,
+                .connected = false,
+                .enabled = false,
+                .powered = (status & (1 << 9)) != 0,
+                .speed = "SuperSpeed (5 Gbps)",
+                .device_desc = "No device",
+            };
         }
     }
 
@@ -966,7 +977,7 @@ pub const XhciController = struct {
             return null;
         }
         if (slot_id == 0 or slot_id > self.max_slots) return null;
-        if (slot_id >= self.slots.len or slot_id >= self.dcbaa.len) {
+        if (slot_id > self.slots.len or slot_id >= self.dcbaa.len) {
             serial.serialWrite("[XHCI] Refusing out-of-range slot ID ");
             serial.serialWriteDec(slot_id);
             serial.serialWrite("\n");
@@ -976,8 +987,34 @@ pub const XhciController = struct {
     }
 
     pub fn disableSlot(self: *XhciController, slot_id: u8) void {
+        _ = self.releaseSlot(slot_id);
+    }
+
+    pub fn releaseSlot(self: *XhciController, slot_id: u8) bool {
         const ctrl = (TRB_TYPE_DISABLE_SLOT << 10) | (@as(u32, slot_id) << 24) | @as(u32, self.cmd_cycle);
-        _ = self.sendCommandRaw(0, 0, ctrl, null);
+        if (!self.sendCommandRaw(0, 0, ctrl, null)) return false;
+
+        // Earlier transfer events may have been queued while waiting for
+        // Disable Slot. They must never reach the next owner of this slot ID.
+        const pending = self.pending_event_count;
+        for (0..pending) |_| {
+            const event = self.popPendingEvent() orelse break;
+            const event_type = (event.control >> 10) & 0x3F;
+            if (event_type != TRB_TYPE_TRANSFER_EVENT or event.control >> 24 != slot_id)
+                self.queuePendingEvent(event);
+        }
+
+        self.dcbaa[slot_id] = 0;
+        self.diag_logged[slot_id] = 0;
+        for (&self.slots) |*slot| {
+            if (!slot.active or slot.slot_id != slot_id) continue;
+            dma.freePage(slot.input_ctx_phys);
+            dma.freePage(slot.dev_ctx_phys);
+            dma.freePage(slot.bulk_buf_phys);
+            slot.* = .{};
+            break;
+        }
+        return true;
     }
 
     pub fn allocSlot(self: *XhciController, slot_id: u8, port_idx: u8, speed_code: u8) ?usize {
@@ -1318,7 +1355,7 @@ pub const XhciController = struct {
         // transfer, so programme EP0 with it before the data stage runs.
         // `updateEp0MaxPacket()` compares against the xHC's own context and
         // does nothing when the value already matches.
-        if (max_p0 != 0) {
+        if (slot.speed_code == 1 and max_p0 != 0) {
             const mps: u8 = @intCast(@min(max_p0, 64));
             _ = self.updateEp0MaxPacket(slot_idx, mps);
         }
@@ -1407,7 +1444,7 @@ pub const XhciController = struct {
                 event = snapshotTrb(ev_trb);
                 const ev_type = (event.control >> 10) & 0x3F;
                 const ev_slot: u8 = @intCast((event.control >> 24) & 0xFF);
-                const ev_dci: u8 = @intCast((event.control >> 16) & 0x3F);
+                const ev_dci: u8 = @intCast((event.control >> 16) & 0x1F);
                 self.advanceEvent();
                 if (ev_type != TRB_TYPE_TRANSFER_EVENT or ev_slot != slot.slot_id or ev_dci != 1) {
                     if (ev_type == TRB_TYPE_TRANSFER_EVENT) self.queuePendingEvent(event);
@@ -1769,7 +1806,7 @@ pub const XhciController = struct {
                     event = snapshotTrb(ev);
                     const ev_type = (event.control >> 10) & 0x3F;
                     const ev_slot: u8 = @intCast((event.control >> 24) & 0xFF);
-                    const ev_dci: u8 = @intCast((event.control >> 16) & 0x3F);
+                    const ev_dci: u8 = @intCast((event.control >> 16) & 0x1F);
                     self.advanceEvent();
                     if (ev_type != TRB_TYPE_TRANSFER_EVENT or ev_slot != slot.slot_id or ev_dci != dci) {
                         if (ev_type == TRB_TYPE_TRANSFER_EVENT) self.queuePendingEvent(event);
@@ -1919,7 +1956,7 @@ pub const XhciController = struct {
             const event_type = (event.control >> 10) & 0x3F;
             if (event_type == TRB_TYPE_TRANSFER_EVENT) {
                 const event_slot: u8 = @intCast((event.control >> 24) & 0xFF);
-                const event_dci: u8 = @intCast((event.control >> 16) & 0x3F);
+                const event_dci: u8 = @intCast((event.control >> 16) & 0x1F);
                 const event_status = event.status;
                 on_transfer(event_slot, event_dci, event_status & 0xFFFFFF, (event_status >> 24) & 0xFF);
             }
@@ -1936,7 +1973,7 @@ pub const XhciController = struct {
             const ev_slot: u8 = @intCast((event.control >> 24) & 0xFF);
             const comp_code: u32 = (event.status >> 24) & 0xFF;
             const rem_bytes: u32 = event.status & 0xFFFFFF;
-            const dci: u8 = @intCast((event.control >> 16) & 0x3F);
+            const dci: u8 = @intCast((event.control >> 16) & 0x1F);
 
             self.advanceEvent();
 

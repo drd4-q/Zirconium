@@ -659,13 +659,21 @@ fn loadReportDescriptor(inst: *HidDevice, dev: *device.UsbDevice) void {
 }
 
 /// Register a new HID interface with the core driver (Linux hid_add_device).
+pub fn unregisterDevice(id: u32) void {
+    for (hid_instances[0..hid_instance_count]) |*inst| {
+        if (inst.active and inst.id == id) inst.active = false;
+    }
+}
+
 pub fn registerHidDevice(dev_idx: usize, dev: *device.UsbDevice, iface_num: u8, dev_type: types.UsbDeviceType) ?*HidDevice {
     // Composite interfaces share the device ID: a second call for the same
     // interface must hand back the existing instance, not decode the same
     // reports twice (`hid_add_device` is called once per interface).
+    var available = hid_instance_count;
     var existing_idx: usize = 0;
     while (existing_idx < hid_instance_count) : (existing_idx += 1) {
         const existing = &hid_instances[existing_idx];
+        if (!existing.active) available = existing_idx;
         if (existing.active and existing.id == dev.id and
             existing.ctrl_idx == dev.ctrl_idx and existing.interface_num == iface_num)
         {
@@ -673,9 +681,9 @@ pub fn registerHidDevice(dev_idx: usize, dev: *device.UsbDevice, iface_num: u8, 
         }
     }
 
-    if (hid_instance_count >= MAX_HID_INSTANCES) return null;
+    if (available >= MAX_HID_INSTANCES) return null;
 
-    var inst = &hid_instances[hid_instance_count];
+    var inst = &hid_instances[available];
     inst.* = .{
         .active = true,
         .id = dev.id,
@@ -765,7 +773,7 @@ pub fn registerHidDevice(dev_idx: usize, dev: *device.UsbDevice, iface_num: u8, 
         @ptrCast(inst),
     );
 
-    hid_instance_count += 1;
+    if (available == hid_instance_count) hid_instance_count += 1;
     logDecodePath(inst);
     return inst;
 }
