@@ -105,7 +105,11 @@ pub fn init() void {
             serial.serialWrite("\n");
         }
 
-        findSimpleFramebuffer(&adapter);
+        if (@import("virtio_gpu.zig").supports(dev)) {
+            adapter.note = "VirtIO GPU control queue";
+        } else {
+            findSimpleFramebuffer(&adapter);
+        }
 
         if (adapter.bound) {
             serial.serialWrite("[DISP]   linear framebuffer at 0x");

@@ -211,6 +211,7 @@ pub fn build(b: *std.Build) void {
     });
     exe.root_module.addAssemblyFile(b.path("src/entry.S"));
     exe.root_module.addAssemblyFile(b.path("src/arch/isr.S"));
+    @import("vendor/bearssl/build.zig").addClient(b, exe.root_module);
     exe.setLinkerScript(b.path("linker.ld"));
     exe.entry = .{ .symbol_name = "_start" };
 

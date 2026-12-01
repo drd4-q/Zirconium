@@ -104,13 +104,13 @@ pub const Task = struct {
     mmap_next: u64 = MMAP_BASE,
     /// Head of the in-arena free list used by HeapAlloc/malloc-style calls.
     heap_free_head: u64 = 0,
-/// Value of FS_BASE the task expects (Linux TLS via arch_prctl).
-fs_base: u64 = 0,
-/// Value of GS_BASE the task expects (Windows TEB for PE personalities).
-gs_base: u64 = 0,
-/// User-memory block holding CRT globals (__p___argc/__p__fmode/...) for PE
-/// tasks; individual offsets are documented in winapi.zig dispatch.
-crt_block: u64 = 0,
+    /// Value of FS_BASE the task expects (Linux TLS via arch_prctl).
+    fs_base: u64 = 0,
+    /// Value of GS_BASE the task expects (Windows TEB for PE personalities).
+    gs_base: u64 = 0,
+    /// User-memory block holding CRT globals (__p___argc/__p__fmode/...) for PE
+    /// tasks; individual offsets are documented in winapi.zig dispatch.
+    crt_block: u64 = 0,
     /// Thread-local storage slots for Win32 TlsAlloc/TlsSetValue.
     tls_slots: [32]u64 = @splat(0),
     tls_used: u32 = 0,
@@ -119,6 +119,8 @@ crt_block: u64 = 0,
     /// User addresses of the ANSI/wide command line (Win32 GetCommandLine).
     cmdline_a: u64 = 0,
     cmdline_w: u64 = 0,
+    /// Route console output to a terminal pane when launched from the GUI.
+    console_tty: ?u8 = null,
     fds: [MAX_FDS]?FileDesc = @splat(null),
     /// Legacy socket table kept for the native ABI's socket/connect/send/recv.
     sockets: [8]?*@import("../net/tcp.zig").Connection = @splat(null),

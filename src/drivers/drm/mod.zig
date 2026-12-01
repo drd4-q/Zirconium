@@ -52,7 +52,16 @@ pub var initialized: bool = false;
 /// talk DDC, ask the display what it can do.
 pub fn init(base: usize, width: u32, height: u32, pitch: u32, bpp: u8) void {
     if (initialized) return;
+    bind(base, width, height, pitch, bpp, false);
+}
+
+pub fn initVirtio(base: usize, width: u32, height: u32) void {
+    bind(base, width, height, width * 4, 32, true);
+}
+
+fn bind(base: usize, width: u32, height: u32, pitch: u32, bpp: u8, virtio: bool) void {
     initialized = true;
+    connector = .{ .name = if (virtio) "Virtual-1" else "eDP-1" };
 
     framebuffer = FrameBuffer{
         .addr = base,
@@ -70,31 +79,33 @@ pub fn init(base: usize, width: u32, height: u32, pitch: u32, bpp: u8) void {
     // Ask the display what it is.  A machine without a display adapter
     // that speaks DDC simply has no EDID, and the connector stays on the
     // mode the bootloader chose.
-    if (readEdid()) |edid| {
+    if (if (virtio) null else readEdid()) |edid| {
         connector.setEdid(edid);
         serial.serialWrite("[DRM] EDID read: ");
         serial.serialWrite(edid.manufacturer[0..3]);
         serial.serialWrite(" ");
         serial.serialWrite(edid.name());
         serial.serialWrite("\n");
-    } else {
+    } else if (!virtio) {
         serial.serialWrite("[DRM] No EDID; using the bootloader's mode\n");
     }
 
     // The connector's mode list starts with the mode the framebuffer is
     // actually in, so that a program asking for "the current mode" gets
     // the truth.
-    var current = Mode{
+    const current = Mode{
         .clock_khz = 0,
         .h_active = @truncate(width),
         .v_active = @truncate(height),
         .h_total = @truncate(width),
         .v_total = @truncate(height),
     };
-    if (connector.preferredMode()) |preferred| {
-        current = preferred;
+    // The active scanout is usable independently of modes reported by EDID.
+    if (!connector.setMode(current)) {
+        if (connector.mode_count < connector.modes.len) connector.mode_count += 1;
+        connector.modes[connector.mode_count - 1] = current;
+        _ = connector.setMode(current);
     }
-    _ = connector.setMode(current);
     crtc = Crtc{ .connector = &connector, .mode = current };
     crtc.enable();
 
@@ -121,6 +132,22 @@ pub fn printStatus(
     writeDec: *const fn (v: u64) void,
 ) void {
     write("[DRM] Display stack\n");
+    if (!initialized) {
+        write("  No graphical scanout.\n");
+        return;
+    }
+    write("  backend   : ");
+    write(switch (@import("../../system/framebuffer.zig").backend) {
+        .firmware => "firmware framebuffer\n",
+        .pci => "PCI framebuffer\n",
+        .virtio_gpu => "VirtIO GPU 2D\n",
+    });
+    const virtio_gpu = @import("../video/virtio_gpu.zig");
+    if (virtio_gpu.accelerationActive()) {
+        write("  acceleration: VirGL clear\n  GPU clears : ");
+        writeDec(virtio_gpu.accelerated_clears);
+        write("\n");
+    }
     write("  connector : ");
     write(connector.name);
     write("\n  status    : ");

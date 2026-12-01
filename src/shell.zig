@@ -45,6 +45,7 @@ const dillo = if (config.features.gui) struct {
 };
 
 const info = @import("programs/info.zig");
+const fastfetch = @import("programs/fastfetch.zig");
 const calc = @import("programs/calc.zig");
 const color = @import("programs/color.zig");
 const clock_mod = @import("programs/clock.zig");
@@ -114,68 +115,64 @@ fn commandEnabled(entry: CmdEntry) bool {
 }
 
 const command_table = [_]CmdEntry{
-    .{ .name = "help",       .run = printHelp },
-    .{ .name = "info",       .run = runInfo },
-    .{ .name = "sysinfo",    .run = runSysinfo },
-    .{ .name = "mem",        .run = runMem },
-    .{ .name = "ps",         .run = showPs },
-    .{ .name = "clear",      .run = cmdClear },
-    .{ .name = "cls",        .run = cmdClear },
-    .{ .name = "halt",       .run = cmdHalt },
-    .{ .name = "reboot",     .run = cmdReboot },
-    .{ .name = "calc",       .run = runCalc },
-    .{ .name = "color",      .run = runColor },
-    .{ .name = "clock",      .run = runClock },
-    .{ .name = "fib",        .run = runFib },
-    .{ .name = "matrix",     .run = cmdMatrix },
-    .{ .name = "lua",        .run = cmdLua,     .feature = .lua },
-    .{ .name = "user",       .run = cmdUser },
-    .{ .name = "exec",       .run = cmdExec },
-    .{ .name = "save",       .run = cmdSave },
-    .{ .name = "ping",       .run = ping_mod.run, .feature = .network },
-    .{ .name = "net",        .run = runNet,       .feature = .network },
-    .{ .name = "get",        .run = web.run,      .feature = .network },
-    .{ .name = "wget",       .run = web.run,      .feature = .network },
-    .{ .name = "dillo",      .run = cmdDillo,   .feature = .gui },
-    .{ .name = "echo",       .run = cmdEcho },
-    .{ .name = "set",        .run = cmdSet },
-    .{ .name = "unset",      .run = cmdUnset },
-    .{ .name = "env",        .run = cmdEnv },
-    .{ .name = "mouse",      .run = showMouse },
-    .{ .name = "screen",     .run = screen_prog.run },
-    .{ .name = "video",      .run = screen_prog.run },
-    .{ .name = "console",    .run = console_prog.run },
+    .{ .name = "help", .run = printHelp },
+    .{ .name = "info", .run = runInfo },
+    .{ .name = "fastfetch", .run = fastfetch.run },
+    .{ .name = "sysinfo", .run = runSysinfo },
+    .{ .name = "mem", .run = runMem },
+    .{ .name = "ps", .run = showPs },
+    .{ .name = "clear", .run = cmdClear },
+    .{ .name = "halt", .run = cmdHalt },
+    .{ .name = "poweroff", .run = cmdPoweroff },
+    .{ .name = "reboot", .run = cmdReboot },
+    .{ .name = "calc", .run = runCalc },
+    .{ .name = "color", .run = runColor },
+    .{ .name = "clock", .run = runClock },
+    .{ .name = "fib", .run = runFib },
+    .{ .name = "matrix", .run = cmdMatrix },
+    .{ .name = "lua", .run = cmdLua, .feature = .lua },
+    .{ .name = "user", .run = cmdUser },
+    .{ .name = "exec", .run = cmdExec },
+    .{ .name = "save", .run = cmdSave },
+    .{ .name = "ping", .run = ping_mod.run, .feature = .network },
+    .{ .name = "net", .run = runNet, .feature = .network },
+    .{ .name = "get", .run = web.run, .feature = .network },
+    .{ .name = "dillo", .run = cmdDillo, .feature = .gui },
+    .{ .name = "echo", .run = cmdEcho },
+    .{ .name = "set", .run = cmdSet },
+    .{ .name = "unset", .run = cmdUnset },
+    .{ .name = "env", .run = cmdEnv },
+    .{ .name = "mouse", .run = showMouse },
+    .{ .name = "screen", .run = screen_prog.run },
+    .{ .name = "console", .run = console_prog.run },
     .{ .name = "resolution", .run = cmdResolution },
-    .{ .name = "gui",        .run = cmdGui,     .feature = .gui },
-    .{ .name = "dhcp",       .run = runDhcp,      .feature = .network },
-    .{ .name = "arpcache",   .run = runArpcache,  .feature = .network },
-    .{ .name = "nslookup",   .run = cmdNslookup,  .feature = .network },
-    .{ .name = "smp",        .run = showSmp,    .feature = .smp },
-    .{ .name = "cpuinfo",    .run = showSmp,    .feature = .smp },
-    .{ .name = "usb",        .run = runUsb,     .feature = .usb },
-    .{ .name = "lsusb",      .run = runUsb,     .feature = .usb },
-    .{ .name = "bt",         .run = bt_prog.run, .feature = .usb },
-    .{ .name = "drm",        .run = drm_prog.run, .feature = .gui },
-    .{ .name = "pci",        .run = pci_prog.run },
-    .{ .name = "klog",       .run = runKlog },
-    .{ .name = "acpi",       .run = showAcpi },
-    .{ .name = "ls",         .run = files.cmdLs },
-    .{ .name = "cat",        .run = files.cmdCat },
-    .{ .name = "touch",      .run = files.cmdTouch },
-    .{ .name = "mkdir",      .run = files.cmdMkdir },
-    .{ .name = "rm",         .run = files.cmdRm },
-    .{ .name = "write",      .run = files.cmdWrite },
-    .{ .name = "append",     .run = files.cmdAppend },
-    .{ .name = "cd",         .run = files.cmdCd },
-    .{ .name = "cp",         .run = files.cmdCopy },
-    .{ .name = "hexdump",    .run = files.cmdHexdump },
-    .{ .name = "mkfs",       .run = runMkfs },
-    .{ .name = "df",         .run = runDf },
-    .{ .name = "uptime",     .run = runUptime },
-    .{ .name = "mount",      .run = runMount },
-    .{ .name = "nano",       .run = cmdNano },
-    .{ .name = "vm",         .run = kvm_prog.run, .feature = .kvm },
-    .{ .name = "kvm",        .run = kvm_prog.run, .feature = .kvm },
+    .{ .name = "gui", .run = cmdGui, .feature = .gui },
+    .{ .name = "dhcp", .run = runDhcp, .feature = .network },
+    .{ .name = "arpcache", .run = runArpcache, .feature = .network },
+    .{ .name = "nslookup", .run = cmdNslookup, .feature = .network },
+    .{ .name = "smp", .run = showSmp, .feature = .smp },
+    .{ .name = "usb", .run = runUsb, .feature = .usb },
+    .{ .name = "bt", .run = bt_prog.run, .feature = .usb },
+    .{ .name = "drm", .run = drm_prog.run },
+    .{ .name = "pci", .run = pci_prog.run },
+    .{ .name = "klog", .run = runKlog },
+    .{ .name = "acpi", .run = showAcpi },
+    .{ .name = "ls", .run = files.cmdLs },
+    .{ .name = "cat", .run = files.cmdCat },
+    .{ .name = "touch", .run = files.cmdTouch },
+    .{ .name = "mkdir", .run = files.cmdMkdir },
+    .{ .name = "rm", .run = files.cmdRm },
+    .{ .name = "write", .run = files.cmdWrite },
+    .{ .name = "append", .run = files.cmdAppend },
+    .{ .name = "cd", .run = files.cmdCd },
+    .{ .name = "cp", .run = files.cmdCopy },
+    .{ .name = "hexdump", .run = files.cmdHexdump },
+    .{ .name = "mkfs", .run = runMkfs },
+    .{ .name = "df", .run = runDf },
+    .{ .name = "uptime", .run = runUptime },
+    .{ .name = "mount", .run = runMount },
+    .{ .name = "nano", .run = cmdNano },
+    .{ .name = "vm", .run = kvm_prog.run, .feature = .kvm },
 };
 
 var cmd_buf: [CMD_MAX]u8 = undefined;
@@ -184,6 +181,10 @@ pub fn run() void {
     root.serial.serialWrite("[SHELL] run: enter\n");
     kb.init();
     root.serial.serialWrite("[SHELL] run: keyboard ready\n");
+    if (config.boot_gui and config.features.gui) {
+        root.serial.serialWrite("[GUI] Starting at boot\n");
+        gui.run();
+    }
 
     // Storage, USB, partitions, filesystems, and the logger are initialized
     // once by the kernel boot path before the shell is entered. The tick
@@ -232,7 +233,6 @@ pub fn run() void {
         vga.write("  Network: none\n");
     }
     vga.setColor(.white, .black);
-
 
     vga.write("\n");
 
@@ -311,12 +311,13 @@ fn printBanner() void {
     }
 }
 
-fn execute(cmd: []const u8) void {
+pub fn execute(cmd: []const u8) void {
     if (cmd.len == 0) return;
 
     // $KEY references are expanded once for the whole line, so both builtin
     // arguments and foreign program paths/args see environment values.
-    const line = expandVars(cmd);
+    const line = std.mem.trim(u8, expandVars(cmd), " \t");
+    if (line.len == 0) return;
 
     var cmd_end: usize = line.len;
     var args_start: usize = line.len;
@@ -328,11 +329,29 @@ fn execute(cmd: []const u8) void {
         }
     }
 
-    const cmd_name = line[0..cmd_end];
+    const name = line[0..cmd_end];
+    const cmd_name = for ([_][2][]const u8{
+        .{ "cls", "clear" },   .{ "wget", "get" },  .{ "video", "screen" },
+        .{ "cpuinfo", "smp" }, .{ "lsusb", "usb" }, .{ "kvm", "vm" },
+    }) |alias| {
+        if (eql(name, alias[0])) break alias[1];
+    } else name;
     const args = if (args_start < line.len) line[args_start..] else "";
 
     for (command_table) |entry| {
         if (eql(entry.name, cmd_name)) {
+            if (!commandEnabled(entry)) {
+                vga.write("Command disabled in kernel configuration.\n");
+                return;
+            }
+            const terminal = vga.gfx_mod.terminal;
+            defer vga.gfx_mod.terminal = terminal;
+            if (terminal != null and eql(cmd_name, "gui")) {
+                vga.write("GUI is already open.\n");
+                return;
+            }
+            if (eql(cmd_name, "matrix") or eql(cmd_name, "nano") or eql(cmd_name, "clock") or eql(cmd_name, "lua"))
+                vga.gfx_mod.terminal = null;
             entry.run(args);
             return;
         }
@@ -514,8 +533,10 @@ fn cmdDillo(args: []const u8) void {
         return;
     }
     dillo.run(args);
-    vga.clear();
-    printBanner();
+    if (vga.gfx_mod.terminal == null) {
+        vga.clear();
+        printBanner();
+    }
 }
 fn cmdGui(_: []const u8) void {
     if (!config.features.gui) {
@@ -565,10 +586,14 @@ fn cmdReboot(_: []const u8) void {
     klog.flush();
     vga.setColor(.yellow, .black);
     vga.write("\n  Rebooting...\n");
-    port_io.outb(0x92, 0x03);
-    while (true) {
-        asm volatile ("cli; hlt");
-    }
+    @import("arch/power.zig").reboot();
+}
+
+fn cmdPoweroff(_: []const u8) void {
+    klog.flush();
+    vga.write("Powering off...\n");
+    @import("arch/power.zig").poweroff();
+    vga.write("Firmware did not power off the machine.\n");
 }
 
 /// Spawn the compiled-in ring 3 test ELF and run it to completion.
@@ -627,7 +652,14 @@ fn spawnAndRun(path: []const u8, args: []const u8) bool {
         root.serial.serialWrite("\n");
         return false;
     };
+    if (vga.gfx_mod.terminal) |terminal| sched.tasks[task_id].console_tty = terminal.id;
     sched.runTask(task_id);
+    if (vga.gfx_mod.terminal != null) {
+        if (sched.exitCodeOf(task_id)) |code| {
+            var buffer: [48]u8 = undefined;
+            vga.write(std.fmt.bufPrint(&buffer, "\nProcess exited with status {d}\n", .{code}) catch unreachable);
+        }
+    }
     return true;
 }
 
@@ -1028,100 +1060,22 @@ fn cmdSave(args: []const u8) void {
 }
 
 fn printHelp(_: []const u8) void {
-    vga.setColor(.cyan, .black);
-    vga.write("\n  === Commands ===\n\n");
-    vga.setColor(.white, .black);
-    vga.write("  System:\n");
-    vga.write("    help          Show this help\n");
-    vga.write("    info          Basic system info\n");
-    vga.write("    sysinfo       Extended system info + PCI\n");
-    vga.write("    mem           Memory map + PMM stats\n");
-    vga.write("    ps            Process/task list\n");
-    vga.write("    clear/cls     Clear screen\n");
-    vga.write("    halt          Halt system\n");
-    vga.write("    reboot        Reboot\n");
-    vga.write("    uptime        Time since boot\n\n");
-    vga.write("  Environment:\n");
-    vga.write("    set K=V       Set environment variable\n");
-    vga.write("    unset K       Remove environment variable\n");
-    vga.write("    env           List all variables\n");
-    vga.write("    echo [-n] t   Print text ($KEY expands to its value)\n\n");
-    vga.write("  Programs:\n");
-    vga.write("    calc          Calculator (a+b, a-b, a*b, a/b)\n");
-    vga.write("    color         VGA color palette demo\n");
-    vga.write("    clock         Real-time clock\n");
-    vga.write("    fib           Fibonacci sequence (F0-F40)\n");
-    vga.write("    matrix        Matrix rain animation\n");
-    if (config.features.lua) {
-        vga.write("    lua           Lua 5.x REPL interpreter\n");
+    vga.write("Commands (Tab completes names)\n");
+    const width = 12;
+    const columns = @max(1, vga.getCols() / width);
+    var column: usize = 0;
+    for (command_table) |entry| {
+        if (!commandEnabled(entry)) continue;
+        vga.write(entry.name);
+        if (column + 1 == columns) {
+            vga.putChar('\n');
+            column = 0;
+        } else {
+            for (entry.name.len..width) |_| vga.putChar(' ');
+            column += 1;
+        }
     }
-    vga.write("    user          Run compiled-in user ELF\n");
-    vga.write("    save [path]   Save user binary to ramfs\n");
-    vga.write("    exec <path>   Run ELF or PE/EXE binary\n\n");
-    vga.write("  Network:\n");
-    if (config.features.network) {
-        vga.write("    net           Network interface info\n");
-        vga.write("    ping [ip]     Ping (default: gateway)\n");
-        vga.write("    get <url>     Fetch URL (CLI web browser)\n");
-        vga.write("    dhcp          Auto-configure IP via DHCP\n");
-        vga.write("    arpcache      Show ARP cache table\n");
-        vga.write("    nslookup <h>  DNS lookup\n");
-    }
-    if (config.features.gui) {
-        vga.write("    dillo [url]   Dillo web browser (GUI / text)\n");
-    }
-    vga.write("\n");
-    vga.write("  CPU / Hardware:\n");
-    if (config.features.smp) {
-        vga.write("    smp/cpuinfo   SMP & per-CPU status\n");
-    }
-    vga.write("    acpi          ACPI tables (RSDP, MADT)\n");
-    if (config.features.usb) {
-        vga.write("    usb           USB controllers & devices status\n");
-        vga.write("    usb debug on  trace HID reports/keys on serial\n");
-        vga.write("    bt            Bluetooth controllers & devices\n");
-    }
-    if (config.features.gui) {
-        vga.write("    drm           display connector, modes and EDID\n");
-    }
-    {
-        vga.write("    pci           PCI devices on the bus\n");
-    }
-    vga.write("    klog          kernel log status/flush/dump/clear\n");
-    vga.write("    usb storage   USB mass storage & disk status\n");
-    vga.write("    usb wifi      USB Wi-Fi adapter status\n\n");
-    vga.write("  Filesystem:\n");
-    vga.write("    ls [path]     List directory\n");
-    vga.write("    cat <file>    Print file contents\n");
-    vga.write("    touch <file>  Create empty file\n");
-    vga.write("    mkdir <dir>   Create directory\n");
-    vga.write("    rm <file>     Remove file\n");
-    vga.write("    cp <s> <d>    Copy file\n");
-    vga.write("    write <f> <t> Write text to file\n");
-    vga.write("    append <f> <t> Append text to file\n");
-    vga.write("    hexdump <f>   Hex+ASCII file viewer\n");
-    vga.write("    cd [path]     Change directory\n");
-    vga.write("    nano <file>   Nano-style text editor\n");
-    vga.write("    df            Disk usage (FAT16)\n");
-    vga.write("    mkfs          Reformat /mnt/disk as blank FAT16\n");
-    vga.write("    mount         List mounted filesystems\n\n");
-    vga.write("  Input:\n");
-    vga.write("    mouse         Show mouse info\n");
-    if (config.features.gui) {
-        vga.write("    gui           Window manager demo (framebuffer)\n\n");
-    }
-    if (config.features.kvm) {
-        vga.write("    vm            The machines this ZVM runs (list, focus, view)\n");
-        vga.write("    vm guest [id] Run the guest driver against a machine\n");
-        vga.write("    vm dev [id]   Show a machine's device as a guest sees it\n\n");
-    }
-    vga.write("  Display:\n");
-    vga.write("    screen        Framebuffer info (mode/pitch/grid)\n");
-    vga.write("    screen redraw Repaint the text console\n");
-    vga.write("    screen refresh  Force a full LFB refresh\n");
-    vga.write("    resolution    Rescale the viewport inside the boot mode\n");
-    vga.write("    console       Where the console goes (serial on/off)\n\n");
-    vga.write("  Keys: Tab=complete, Up/Down=history, PgUp/PgDn=scroll\n\n");
+    if (column != 0) vga.putChar('\n');
 }
 
 fn cmdSet(args: []const u8) void {
@@ -1261,7 +1215,7 @@ fn printStr(s: []const u8) void {
     }
 }
 
-fn tabComplete(buf: []u8, len: usize) usize {
+pub fn tabComplete(buf: []u8, len: usize) usize {
     if (len == 0) return len;
     const prefix = buf[0..len];
 
@@ -1280,7 +1234,7 @@ fn tabComplete(buf: []u8, len: usize) usize {
 
     if (match_count == 1) {
         clearLine(len);
-        const copy_len = @min(last_match.len, CMD_MAX - 1);
+        const copy_len = @min(last_match.len, buf.len);
         @memcpy(buf[0..copy_len], last_match[0..copy_len]);
         printStr(last_match);
         return copy_len;
@@ -1299,19 +1253,13 @@ fn tabComplete(buf: []u8, len: usize) usize {
                 }
             }
             if (cmd.len < common_len) common_len = cmd.len;
-            last_match = cmd;
         }
     }
 
     if (common_len > prefix.len) {
         clearLine(len);
-        // Reveal the rest of the common prefix as spaces. The old code copied
-        // `prefix[0..copy_len]` with copy_len > prefix.len, which is an
-        // out-of-bounds slice and panics in any Debug build the moment a word
-        // completes.
-        const copy_len = @min(common_len, CMD_MAX - 1);
-        @memcpy(buf[0..len], prefix);
-        @memset(buf[len..copy_len], ' ');
+        const copy_len = @min(common_len, buf.len);
+        @memcpy(buf[0..copy_len], last_match[0..copy_len]);
         printStr(buf[0..copy_len]);
         return copy_len;
     }
@@ -1352,59 +1300,59 @@ fn readLineEnhanced(buf: []u8, max_len: usize) usize {
             asm volatile ("hlt");
             continue;
         };
-            if (ch == '\n' or ch == '\r') {
-                vga.putChar('\n');
-                return pos;
-            } else if (ch == 0x08) {
-                if (pos > 0) {
-                    pos -= 1;
-                    vga.putChar(0x08);
-                    vga.putChar(' ');
-                    vga.putChar(0x08);
-                }
-            } else if (ch == kb.KEY_UP) {
-                const max_hist: i32 = @intCast(@min(history_count, HISTORY_SIZE));
-                if (history_pos < max_hist - 1) {
-                    history_pos += 1;
-                    const maybe_cmd = historyGet(history_pos);
-                    if (maybe_cmd) |cmd| {
-                        clearLine(pos);
-                        const copy_len = @min(cmd.len, max_len - 1);
-                        @memcpy(buf[0..copy_len], cmd[0..copy_len]);
-                        printStr(buf[0..copy_len]);
-                        pos = copy_len;
-                    }
-                }
-            } else if (ch == kb.KEY_DOWN) {
-                if (history_pos > 0) {
-                    history_pos -= 1;
-                    const maybe_cmd = historyGet(history_pos);
-                    if (maybe_cmd) |cmd| {
-                        clearLine(pos);
-                        const copy_len = @min(cmd.len, max_len - 1);
-                        @memcpy(buf[0..copy_len], cmd[0..copy_len]);
-                        printStr(buf[0..copy_len]);
-                        pos = copy_len;
-                    }
-                } else if (history_pos == 0) {
-                    history_pos = -1;
-                    clearLine(pos);
-                    pos = 0;
-                }
-            } else if (ch == kb.KEY_PAGE_UP) {
-                // One console, one scrollback: the framebuffer and the VGA
-                // text buffer used to keep separate histories, so this had to
-                // branch on which one was live.
-                vga.scrollBackText(vga.getRows() - 1);
-            } else if (ch == kb.KEY_PAGE_DOWN) {
-                vga.scrollForwardText(vga.getRows() - 1);
-            } else if (ch == kb.KEY_TAB) {
-                pos = tabComplete(buf, pos);
-            } else if (ch >= 0x20 and ch < 0x7F) {
-                buf[pos] = ch;
-                pos += 1;
-                vga.putChar(ch);
+        if (ch == '\n' or ch == '\r') {
+            vga.putChar('\n');
+            return pos;
+        } else if (ch == 0x08) {
+            if (pos > 0) {
+                pos -= 1;
+                vga.putChar(0x08);
+                vga.putChar(' ');
+                vga.putChar(0x08);
             }
+        } else if (ch == kb.KEY_UP) {
+            const max_hist: i32 = @intCast(@min(history_count, HISTORY_SIZE));
+            if (history_pos < max_hist - 1) {
+                history_pos += 1;
+                const maybe_cmd = historyGet(history_pos);
+                if (maybe_cmd) |cmd| {
+                    clearLine(pos);
+                    const copy_len = @min(cmd.len, max_len - 1);
+                    @memcpy(buf[0..copy_len], cmd[0..copy_len]);
+                    printStr(buf[0..copy_len]);
+                    pos = copy_len;
+                }
+            }
+        } else if (ch == kb.KEY_DOWN) {
+            if (history_pos > 0) {
+                history_pos -= 1;
+                const maybe_cmd = historyGet(history_pos);
+                if (maybe_cmd) |cmd| {
+                    clearLine(pos);
+                    const copy_len = @min(cmd.len, max_len - 1);
+                    @memcpy(buf[0..copy_len], cmd[0..copy_len]);
+                    printStr(buf[0..copy_len]);
+                    pos = copy_len;
+                }
+            } else if (history_pos == 0) {
+                history_pos = -1;
+                clearLine(pos);
+                pos = 0;
+            }
+        } else if (ch == kb.KEY_PAGE_UP) {
+            // One console, one scrollback: the framebuffer and the VGA
+            // text buffer used to keep separate histories, so this had to
+            // branch on which one was live.
+            vga.scrollBackText(vga.getRows() - 1);
+        } else if (ch == kb.KEY_PAGE_DOWN) {
+            vga.scrollForwardText(vga.getRows() - 1);
+        } else if (ch == kb.KEY_TAB) {
+            pos = tabComplete(buf, pos);
+        } else if (ch >= 0x20 and ch < 0x7F) {
+            buf[pos] = ch;
+            pos += 1;
+            vga.putChar(ch);
+        }
     }
     return pos;
 }
@@ -1419,5 +1367,3 @@ fn serialPollKey() ?u8 {
         else => raw,
     };
 }
-
-const port_io = @import("arch/port.zig");

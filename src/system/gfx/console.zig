@@ -166,20 +166,20 @@ pub fn setSerialMirror(on: bool) void {
 /// shadow buffer and stays invisible until the next `write()` (i.e. until
 /// Enter runs a command).  `write()` uses `putCharInternal()` and flushes
 /// once at the end, so a long string is still one flush.
-pub fn putChar(ch: u8) void {
-    putCharInternal(ch);
+pub fn putChar(ch: u8, serial_ch: u8) void {
+    putCharInternal(ch, serial_ch);
     if (have_surface) surface.flush();
 }
 
 /// `putChar` without the surface flush; the caller flushes once.
-fn putCharInternal(ch: u8) void {
+fn putCharInternal(ch: u8, serial_ch: u8) void {
     ensureBound();
 
     // The serial console.  This is the one place every character goes
     // through, so the mirror cannot miss a number written with writeDec()
     // or a colour change.
     if (serial_mirror) {
-        const buf = [_]u8{ch};
+        const buf = [_]u8{serial_ch};
         root.serial.serialWrite(&buf);
     }
 
@@ -244,7 +244,7 @@ fn putCharInternal(ch: u8) void {
 pub fn write(str: []const u8) void {
     ensureBound();
     for (str) |ch| {
-        putCharInternal(ch);
+        putCharInternal(ch, ch);
     }
     if (have_surface) surface.flush();
 }

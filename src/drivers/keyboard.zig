@@ -152,6 +152,17 @@ pub const KEY_END: u8 = 0x88;
 pub const KEY_DELETE: u8 = 0x89;
 pub const KEY_INSERT: u8 = 0x8A;
 
+pub const KEY_F1: u8 = 0x90;
+pub const KEY_F2: u8 = 0x91;
+pub const KEY_F3: u8 = 0x92;
+pub const KEY_F4: u8 = 0x93;
+pub const KEY_F5: u8 = 0x94;
+pub const KEY_F6: u8 = 0x95;
+pub const KEY_F7: u8 = 0x96;
+pub const KEY_F8: u8 = 0x97;
+pub const KEY_F9: u8 = 0x98;
+pub const KEY_F10: u8 = 0x99;
+
 pub fn pollKey() ?u8 {
     // 1. Check directly queued keys (e.g. from USB keyboard)
     if (direct_key_head != direct_key_tail) {
@@ -291,6 +302,7 @@ fn scancodeToAscii(sc: u8) u8 {
         0x34 => base = '.',
         0x35 => base = '/',
         0x39 => base = ' ',
+        0x3B...0x44 => return KEY_F1 + (sc - 0x3B),
         else => return 0,
     }
 
@@ -317,15 +329,27 @@ fn scancodeToAscii(sc: u8) u8 {
 
 fn shiftToAscii(ch: u8) u8 {
     return switch (ch) {
-        '1' => '!', '2' => '@', '3' => '#', '4' => '$',
-        '5' => '%', '6' => '^', '7' => '&', '8' => '*',
-        '9' => '(', '0' => ')',
-        '-' => '_', '=' => '+',
-        '[' => '{', ']' => '}',
+        '1' => '!',
+        '2' => '@',
+        '3' => '#',
+        '4' => '$',
+        '5' => '%',
+        '6' => '^',
+        '7' => '&',
+        '8' => '*',
+        '9' => '(',
+        '0' => ')',
+        '-' => '_',
+        '=' => '+',
+        '[' => '{',
+        ']' => '}',
         '\\' => '|',
-        ';' => ':', '\'' => '"',
+        ';' => ':',
+        '\'' => '"',
         '`' => '~',
-        ',' => '<', '.' => '>', '/' => '?',
+        ',' => '<',
+        '.' => '>',
+        '/' => '?',
         else => ch,
     };
 }

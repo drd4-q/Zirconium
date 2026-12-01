@@ -44,3 +44,33 @@ pub inline fn split(value: u32) struct { r: u8, g: u8, b: u8 } {
         .b = @intCast(value & 0xFF),
     };
 }
+
+/// A solid RGB332 cell uses this tag in place of a glyph and the color in
+/// the attribute byte. This keeps terminal history and redraws cell-based.
+pub const rgb_cell: u8 = 0xFE;
+
+pub fn rgb332(fg: u8, bg: u8) u32 {
+    const value = @as(u32, bg) << 4 | fg;
+    const r = (value >> 5) * 255 / 7;
+    const g = ((value >> 2) & 7) * 255 / 7;
+    const b = (value & 3) * 255 / 3;
+    return r << 16 | g << 8 | b;
+}
+
+pub fn nearest(color: u32) u8 {
+    const target = split(color);
+    var index: u8 = 0;
+    var best = ~@as(u32, 0);
+    for (rgb_table, 0..) |candidate, i| {
+        const c = split(candidate);
+        const r = @as(i32, target.r) - c.r;
+        const g = @as(i32, target.g) - c.g;
+        const b = @as(i32, target.b) - c.b;
+        const distance: u32 = @intCast(r * r + g * g + b * b);
+        if (distance < best) {
+            best = distance;
+            index = @intCast(i);
+        }
+    }
+    return index;
+}

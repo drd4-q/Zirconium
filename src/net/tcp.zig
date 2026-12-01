@@ -37,6 +37,7 @@ pub const Connection = struct {
     rx_buf: [65536]u8 = undefined,
     rx_len: usize = 0,
     rx_ready: bool = false,
+    quiet: bool = false,
     retx_buf: [1500]u8 = undefined,
     retx_len: usize = 0,
     retx_flags: u8 = 0,
@@ -57,6 +58,7 @@ pub fn allocConnection() ?*Connection {
     for (&connections, 0..) |*c, i| {
         if (c.state == .closed and c.id == -1) {
             c.* = .{};
+            c.quiet = false;
             c.id = @intCast(i);
             c.local_port = next_port;
             next_port +%= 1;
@@ -111,21 +113,14 @@ pub fn handlePacket(frame: []const u8, ihl: usize) void {
 
     // Data — accept before the FIN/RST state transitions so a data+FIN
     // segment (typical HTTP/1.x close) is received, not dropped.
-    if (data_len > 0 and (conn.state == .established or conn.state == .close_wait)) {
-        if (seq == conn.ack_num) {
-            // In-order segment: append and advance the ack.
-            conn.ack_num = seq +% @as(u32, @intCast(data_len));
-            const copy_len = @min(data_len, conn.rx_buf.len - conn.rx_len);
-            @memcpy(conn.rx_buf[conn.rx_len..][0..copy_len], tcp_data[tcp_hdr_len..][0..copy_len]);
-            conn.rx_len += copy_len;
+    if (data_len > 0 and conn.state == .established) {
+        if (seq == conn.ack_num and data_len <= conn.rx_buf.len - conn.rx_len) {
+            @memcpy(conn.rx_buf[conn.rx_len..][0..data_len], tcp_data[tcp_hdr_len..]);
+            conn.rx_len += data_len;
             conn.rx_ready = true;
-            sendPacket(conn, 0x10, null); // ACK
-        } else {
-            // Retransmission or out-of-order. The old code appended blindly and
-            // set ack_num from the incoming seq, which duplicated bytes in
-            // rx_buf and could rewind the ack. Just re-ACK what we have.
-            sendPacket(conn, 0x10, null);
+            conn.ack_num +%= @intCast(data_len);
         }
+        sendPacket(conn, 0x10, null);
     }
 
     if (flags & 0x02 != 0 and flags & 0x10 == 0) { // SYN
@@ -135,9 +130,11 @@ pub fn handlePacket(frame: []const u8, ihl: usize) void {
             conn.remote_ip = src_ip;
             conn.ack_num = seq + 1;
 
-            vga.setColor(.light_green, .black);
-            vga.write("[TCP] SYN received, sending SYN-ACK\n");
-            vga.setColor(.white, .black);
+            if (!conn.quiet) {
+                vga.setColor(.light_green, .black);
+                vga.write("[TCP] SYN received, sending SYN-ACK\n");
+                vga.setColor(.white, .black);
+            }
 
             sendPacket(conn, 0x12, null);
             conn.seq_num += 1;
@@ -150,9 +147,11 @@ pub fn handlePacket(frame: []const u8, ihl: usize) void {
             conn.retx_active = false;
             conn.retx_len = 0;
 
-            vga.setColor(.light_green, .black);
-            vga.write("[TCP] Connection established!\n");
-            vga.setColor(.white, .black);
+            if (!conn.quiet) {
+                vga.setColor(.light_green, .black);
+                vga.write("[TCP] Connection established!\n");
+                vga.setColor(.white, .black);
+            }
 
             port_io.serialWrite("[TCP] Connection established\n");
 
@@ -164,9 +163,11 @@ pub fn handlePacket(frame: []const u8, ihl: usize) void {
                 conn.state = .established;
                 conn.retx_active = false;
                 conn.retx_len = 0;
-                vga.setColor(.light_green, .black);
-                vga.write("[TCP] Connection established!\n");
-                vga.setColor(.white, .black);
+                if (!conn.quiet) {
+                    vga.setColor(.light_green, .black);
+                    vga.write("[TCP] Connection established!\n");
+                    vga.setColor(.white, .black);
+                }
                 port_io.serialWrite("[TCP] Connection established\n");
             },
             .established, .close_wait => {
@@ -178,14 +179,14 @@ pub fn handlePacket(frame: []const u8, ihl: usize) void {
                 conn.state = .fin_wait_2;
                 conn.retx_active = false;
                 conn.retx_len = 0;
-                vga.write("[TCP] FIN_WAIT_2\n");
+                if (!conn.quiet) vga.write("[TCP] FIN_WAIT_2\n");
             },
             .last_ack => {
                 conn.state = .closed;
                 conn.retx_active = false;
                 conn.retx_len = 0;
                 conn.id = -1;
-                vga.write("[TCP] Connection closed (LAST_ACK)\n");
+                if (!conn.quiet) vga.write("[TCP] Connection closed (LAST_ACK)\n");
             },
             else => {},
         }
@@ -195,9 +196,13 @@ pub fn handlePacket(frame: []const u8, ihl: usize) void {
     if (flags & 0x01 != 0) {
         switch (conn.state) {
             .established, .close_wait => {
-                conn.ack_num = seq +% @as(u32, @intCast(data_len)) +% 1;
+                if (seq +% @as(u32, @intCast(data_len)) != conn.ack_num) {
+                    sendPacket(conn, 0x10, null);
+                    return;
+                }
+                conn.ack_num +%= 1;
                 conn.state = .close_wait;
-                vga.write("[TCP] FIN received, sending ACK\n");
+                if (!conn.quiet) vga.write("[TCP] FIN received, sending ACK\n");
                 sendPacket(conn, 0x10, null); // ACK
             },
             .fin_wait_2 => {
@@ -206,7 +211,7 @@ pub fn handlePacket(frame: []const u8, ihl: usize) void {
                 conn.state = .time_wait;
                 conn.retx_last = timer.ticks;
                 conn.retx_count = 0;
-                vga.write("[TCP] TIME_WAIT\n");
+                if (!conn.quiet) vga.write("[TCP] TIME_WAIT\n");
             },
             else => {},
         }
@@ -218,7 +223,7 @@ pub fn handlePacket(frame: []const u8, ihl: usize) void {
         conn.retx_active = false;
         conn.retx_len = 0;
         conn.id = -1;
-        vga.write("[TCP] RST received\n");
+        if (!conn.quiet) vga.write("[TCP] RST received\n");
         port_io.serialWrite("[TCP] RST received\n");
     }
 }
@@ -323,9 +328,11 @@ pub fn retxTick() void {
                     port_io.serialWriteDec(c.retx_count);
                     port_io.serialWrite("\n");
                 } else {
-                    vga.setColor(.light_red, .black);
-                    vga.write("[TCP] Retransmission limit reached, closing connection\n");
-                    vga.setColor(.white, .black);
+                    if (!c.quiet) {
+                        vga.setColor(.light_red, .black);
+                        vga.write("[TCP] Retransmission limit reached, closing connection\n");
+                        vga.setColor(.white, .black);
+                    }
                     c.state = .closed;
                     c.retx_active = false;
                     c.retx_len = 0;
@@ -347,11 +354,13 @@ pub fn openConn(conn: *Connection, dst_ip: [4]u8, dst_port_val: u16) void {
     conn.retx_len = 0;
     conn.retx_count = 0;
 
-    vga.write("[TCP] Connecting to ");
-    net.printIp(dst_ip);
-    vga.write(":");
-    vga.writeDec(dst_port_val);
-    vga.write("...\n");
+    if (!conn.quiet) {
+        vga.write("[TCP] Connecting to ");
+        net.printIp(dst_ip);
+        vga.write(":");
+        vga.writeDec(dst_port_val);
+        vga.write("...\n");
+    }
 
     port_io.serialWrite("[TCP] Connecting to ");
     net.printIpSerial(dst_ip);
@@ -390,14 +399,25 @@ var isn_counter: u32 = 0x1000;
 /// connection slots are in use — the old version hit `unreachable`, which is a
 /// kernel panic in Debug and UB in ReleaseFast.
 pub fn connect(dst_ip: [4]u8, dst_port_val: u16) ?*Connection {
+    return connectWithTrace(dst_ip, dst_port_val, true);
+}
+
+pub fn connectQuiet(dst_ip: [4]u8, dst_port_val: u16) ?*Connection {
+    return connectWithTrace(dst_ip, dst_port_val, false);
+}
+
+fn connectWithTrace(dst_ip: [4]u8, dst_port_val: u16, trace: bool) ?*Connection {
     const conn = allocConnection() orelse {
-        vga.setColor(.light_red, .black);
-        vga.write("[TCP] No free connections\n");
-        vga.setColor(.white, .black);
+        if (trace) {
+            vga.setColor(.light_red, .black);
+            vga.write("[TCP] No free connections\n");
+            vga.setColor(.white, .black);
+        }
         port_io.serialWrite("[TCP] No free connections\n");
         return null;
     };
 
+    conn.quiet = !trace;
     openConn(conn, dst_ip, dst_port_val);
 
     return conn;
@@ -453,11 +473,11 @@ pub fn close(conn: *Connection) void {
         conn.state = .fin_wait_1;
         conn.retx_last = timer.ticks;
         conn.retx_count = 0;
-        vga.write("[TCP] Sending FIN\n");
+        if (!conn.quiet) vga.write("[TCP] Sending FIN\n");
     } else if (conn.state == .close_wait) {
         sendPacket(conn, 0x11, null); // FIN+ACK
         conn.state = .last_ack;
-        vga.write("[TCP] Sending FIN (close_wait)\n");
+        if (!conn.quiet) vga.write("[TCP] Sending FIN (close_wait)\n");
     } else {
         conn.state = .closed;
         conn.retx_active = false;
@@ -475,6 +495,20 @@ pub fn disconnect(conn: *Connection) void {
     conn.retx_active = false;
     conn.retx_len = 0;
     conn.id = -1;
+}
+
+/// Drain queued bytes and advertise the newly available receive window.
+pub fn receive(conn: *Connection, out: []u8) usize {
+    const count = @min(out.len, conn.rx_len);
+    if (count == 0) return 0;
+    const previous_space = conn.rx_buf.len - conn.rx_len;
+    @memcpy(out[0..count], conn.rx_buf[0..count]);
+    std.mem.copyForwards(u8, conn.rx_buf[0 .. conn.rx_len - count], conn.rx_buf[count..conn.rx_len]);
+    conn.rx_len -= count;
+    conn.rx_ready = conn.rx_len != 0;
+    if (conn.state == .established and previous_space < conn.rx_buf.len / 2)
+        sendPacket(conn, 0x10, null);
+    return count;
 }
 
 pub fn resetState(conn: *Connection) void {

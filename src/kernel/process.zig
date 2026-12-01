@@ -267,7 +267,8 @@ fn pushAux(b: *StackBuilder, key: u64, value: u64) void {
 fn setupWindowsStack(
     t: *task.Task,
     as: address_space.AddressSpace,
-    stack_phys: u64,    argline: []const u8,
+    stack_phys: u64,
+    argline: []const u8,
 ) !u64 {
     var b = StackBuilder{ .phys_base = stack_phys, .sp = USER_STACK_TOP - 64 };
 
@@ -368,11 +369,13 @@ pub fn exitCurrent(code: i32) void {
         }
     }
 
-    vga.setColor(.yellow, .black);
-    vga.write("\n[PROC] Process exited with code ");
-    vga.writeDec(@as(u64, @intCast(@as(u32, @bitCast(code)))));
-    vga.write("\n");
-    vga.setColor(.white, .black);
+    if (idx_signed < 0 or scheduler.tasks[@intCast(idx_signed)].console_tty == null) {
+        vga.setColor(.yellow, .black);
+        vga.write("\n[PROC] Process exited with code ");
+        vga.writeDec(@as(u64, @intCast(@as(u32, @bitCast(code)))));
+        vga.write("\n");
+        vga.setColor(.white, .black);
+    }
 
     serial.serialWrite("\n[PROC] Process exited with code ");
     serial.serialWriteDec(@as(u64, @intCast(@as(u32, @bitCast(code)))));

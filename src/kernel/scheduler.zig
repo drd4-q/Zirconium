@@ -588,6 +588,7 @@ pub fn scheduleTick(frame: ?*isr.InterruptFrame) void {
 /// Polling that may block, so it must run from a context that can wait (the
 /// shell loop and between scheduled tasks) - never from the tick handler.
 pub fn pollDeferred() void {
+    @import("../system/framebuffer.zig").present();
     @import("../drivers/usb.zig").poll();
     @import("../drivers/usb.zig").pollHid();
     // The Bluetooth controllers: the events arrive on the interrupt

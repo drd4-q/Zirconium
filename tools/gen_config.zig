@@ -125,6 +125,7 @@ const Network = struct {
 };
 
 const Boot = struct {
+    gui: bool = false,
     stages: []const StageSpec,
 };
 
@@ -268,7 +269,8 @@ pub fn main(init: std.process.Init) !void {
     }
 
     // ─── Resolve the boot sequence ────────────────────────────────
-    var stages: std.ArrayList(StageSpec) = .empty;    for (config.boot.stages) |spec| {
+    var stages: std.ArrayList(StageSpec) = .empty;
+    for (config.boot.stages) |spec| {
         if (!isKnown(&stage_names, spec.name)) {
             std.debug.print("gen_config: unknown boot stage '{s}'\n", .{spec.name});
             return error.UnknownStage;
@@ -355,6 +357,8 @@ pub fn main(init: std.process.Init) !void {
 
     try w.print("pub const kernel_name = \"{s}\";\n", .{config.kernel.name});
     try w.print("pub const kernel_version = \"{s}\";\n\n", .{config.kernel.version});
+
+    try w.print("pub const boot_gui = {};\n\n", .{config.boot.gui});
 
     // The feature enum, so the kernel can talk about features by name.
     try w.writeAll("/// Every feature the kernel knows about.\npub const Feature = enum {\n");

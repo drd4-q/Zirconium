@@ -51,11 +51,14 @@ fn modes() void {
         writeDec(mode.h_active);
         write("x");
         writeDec(mode.v_active);
-        write(" @ ");
-        writeDec(mode.refreshRate());
-        write(" Hz, ");
-        writeDec(mode.clock_khz);
-        write(" kHz\n");
+        if (mode.clock_khz != 0) {
+            write(" @ ");
+            writeDec(mode.refreshRate());
+            write(" Hz, ");
+            writeDec(mode.clock_khz);
+            write(" kHz");
+        }
+        write("\n");
     }
 }
 

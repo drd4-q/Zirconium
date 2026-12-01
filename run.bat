@@ -4,6 +4,7 @@ setlocal enabledelayedexpansion
 set DISPLAY_MODE=-display gtk
 set VNC_MSG=
 set GDB_OPTS=
+set VIDEO_MODEL=virtio
 
 for %%a in (%*) do (
     if "%%a"=="--vnc" (
@@ -19,6 +20,7 @@ for %%a in (%*) do (
         set GDB_OPTS=-s -S
         echo === GDB Remote Debugging Enabled (target remote localhost:1234) ===
     )
+    if "%%a"=="--legacy-vga" set VIDEO_MODEL=std
 )
 
 echo === Building Zirconium (ReleaseFast) ===
@@ -97,7 +99,9 @@ if errorlevel 1 (
 !QEMU_CMD! ^
     !BOOT_OPT! ^
     -m 512M ^
+    -cpu qemu64,+rdrand ^
     -smp 4 ^
+    -vga !VIDEO_MODEL! ^
     -device e1000,netdev=net0 ^
     -netdev user,id=net0,hostfwd=tcp::8080-:80 ^
     -drive if=none,id=hd0,file=disk.img,format=raw ^

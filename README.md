@@ -25,7 +25,8 @@ A special thanks to the [Dillo](https://git.dillo-browser.org/dillo/tree/) proje
 - Ring 3 user-space with INT 0x80 syscalls, per-task address spaces (COW)
 - Foreign binaries: static Linux ELF (via `syscall`) and Win32 PE32+ .exe (emulated thunks)//half worked 
 - Custom TCP/IP stack over an e1000 NIC (ARP, IP, ICMP, TCP, UDP, DNS, DHCP, HTTP)
-- Dillo web browser port (`dillo` command)// don't work correctly
+- Zirconium Web for HTML and plain text. Open **Web browser** in `gui`, or run `dillo <URL>`. Use **Ctrl+L** to enter an address.
+- HTTPS uses TLS 1.2 and verifies the site name and certificate chain against bundled trust anchors. To trust an additional CA, place its PEM certificate in `/mnt/disk/cabundle.pem`. HTTPS uses the hardware clock and a CPU with RDRAND.
 - VFS with ramfs, FAT16 over virtio-blk disk
 - On-disk shell with programs: networking, Lua interpreter, nano editor, and more
 - Minimal Lua interpreter with native bindings//i dont test it
@@ -58,6 +59,16 @@ zig run --dep edid  -Mroot=tools/test_edid.zig  -Medid=src/drivers/drm/edid.zig
 zig run --dep ftdi  -Mroot=tools/test_ftdi.zig  -Mftdi=src/drivers/usb/serial/ftdi_proto.zig
 zig run --dep hidpp -Mroot=tools/test_hidpp.zig -Mhidpp=src/drivers/hid/hidpp_proto.zig
 ```
+
+Set `boot.gui` to `true` in `config/kernel.json` and rebuild to open the graphical workspace at startup. Press Esc to return to the console. The default is `false`.
+
+### GPU support
+
+The QEMU launchers use VirtIO GPU by default. Zirconium programs one 2D scanout at boot and sends changed regions to it for the console and GUI. `drm` reports the active backend and scanout size. For a custom QEMU command, use `-vga virtio` or `-vga none -device virtio-gpu-pci`.
+
+On a Linux host with VirGL-enabled QEMU and working OpenGL, `./run.sh --virgl` enables experimental GPU clears. `drm` shows VirGL only after a texture readback succeeds and reports how many clears ran on the renderer. The guest uses VirtIO texture uploads for its remaining drawing. Guest OpenGL and Vulkan APIs are not exposed.
+
+Pass `--legacy-vga` to either launcher to test the firmware framebuffer. Physical GPUs still use the framebuffer supplied by the firmware when available.
 
 ## Docs
 

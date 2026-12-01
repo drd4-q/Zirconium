@@ -29,12 +29,12 @@ fn readU8(addr: usize) u8 {
 }
 
 fn readU32(addr: usize) u32 {
-    const p: *const u32 = @ptrFromInt(addr);
+    const p: *align(1) const u32 = @ptrFromInt(addr);
     return p.*;
 }
 
 fn readU64(addr: usize) u64 {
-    const p: *const u64 = @ptrFromInt(addr);
+    const p: *align(1) const u64 = @ptrFromInt(addr);
     return p.*;
 }
 
@@ -147,6 +147,33 @@ fn parseXsdt(rsdp: usize) void {
         const tab: usize = @intCast(tab_addr);
         if (hasSignature(tab, "APIC")) parseMadt(tab);
     }
+}
+
+pub fn powerTable() ?[]const u8 {
+    const rsdp = findRsdp() orelse return null;
+    if (readU8(rsdp + 15) >= 2) {
+        if (findPowerTable(readU64(rsdp + 24), "XSDT", 8)) |table| return table;
+    }
+    return findPowerTable(readU32(rsdp + 16), "RSDT", 4);
+}
+
+fn findPowerTable(addr: usize, signature: []const u8, stride: usize) ?[]const u8 {
+    const table = readTable(addr, signature) orelse return null;
+    var pos: usize = 36;
+    while (pos + stride <= table.len) : (pos += stride) {
+        const child = if (stride == 8) readU64(addr + pos) else readU32(addr + pos);
+        if (readTable(child, "FACP")) |fadt| return fadt;
+    }
+    return null;
+}
+
+pub fn readTable(addr: usize, signature: []const u8) ?[]const u8 {
+    const limit = 64 * 1024 * 1024 * 1024;
+    if (addr == 0 or addr > limit - 36 or !hasSignature(addr, signature)) return null;
+    const length = readU32(addr + 4);
+    if (length < 36 or length > 1024 * 1024 or length > limit - addr) return null;
+    if (!checksumOk(addr, length)) return null;
+    return bytesAt(addr)[0..length];
 }
 
 pub fn discover() bool {

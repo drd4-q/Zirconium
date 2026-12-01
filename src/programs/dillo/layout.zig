@@ -1,14 +1,13 @@
 const std = @import("std");
-const css = @import("css.zig");
 
-pub const MAX_LINES: usize = 96;
-pub const LINE_LEN: usize = 76;
-pub const MAX_LINKS: usize = 32;
+pub const MAX_LINES: usize = 512;
+pub const LINE_LEN: usize = 112;
+pub const MAX_LINKS: usize = 128;
 
 pub const Link = struct {
     text: [32]u8 = undefined,
     text_len: usize = 0,
-    url: [128]u8 = undefined,
+    url: [@import("url.zig").MAX_URL]u8 = undefined,
     url_len: usize = 0,
     line_idx: usize = 0,
 };
@@ -43,7 +42,7 @@ pub const Document = struct {
         const l = &self.links[self.link_count];
         l.text_len = @min(text.len, 32);
         @memcpy(l.text[0..l.text_len], text[0..l.text_len]);
-        l.url_len = @min(url.len, 128);
+        l.url_len = @min(url.len, l.url.len);
         @memcpy(l.url[0..l.url_len], url[0..l.url_len]);
         l.line_idx = line_idx;
         self.link_count += 1;

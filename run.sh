@@ -7,6 +7,7 @@ cd "$SCRIPT_DIR"
 DISPLAY_MODE="-display gtk"
 VNC_MSG=""
 GDB_OPTS=""
+VIDEO_MODEL=virtio
 
 for arg in "$@"; do
     if [ "$arg" == "--vnc" ]; then
@@ -19,8 +20,22 @@ for arg in "$@"; do
     elif [ "$arg" == "--gdb" ]; then
         GDB_OPTS="-s -S"
         echo "=== GDB Remote Debugging Enabled (target remote localhost:1234) ==="
+    elif [ "$arg" == "--legacy-vga" ]; then
+        VIDEO_MODEL=std
+    elif [ "$arg" == "--virgl" ]; then
+        VIDEO_MODEL=virgl
     fi
 done
+
+VIDEO_OPTS=(-vga "$VIDEO_MODEL")
+if [ "$VIDEO_MODEL" == "virgl" ]; then
+    VIDEO_OPTS=(-vga none -device virtio-vga-gl)
+    if [ -n "$VNC_MSG" ]; then
+        DISPLAY_MODE="-display egl-headless $DISPLAY_MODE"
+    else
+        DISPLAY_MODE="-display gtk,gl=on"
+    fi
+fi
 
 echo "=== Building Zirconium (ReleaseFast) ==="
 zig build -Drelease
@@ -52,7 +67,9 @@ qemu-system-x86_64 \
     -cdrom kernel.iso \
     -boot d \
     -m 512M \
+    -cpu qemu64,+rdrand \
     -smp 4 \
+    "${VIDEO_OPTS[@]}" \
     -device e1000,netdev=net0 \
     -netdev user,id=net0,hostfwd=tcp::8080-:80 \
     -drive if=none,id=hd0,file=disk.img,format=raw \

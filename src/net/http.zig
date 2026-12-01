@@ -1,3 +1,4 @@
+const std = @import("std");
 const root = @import("root");
 const vga = root.vga;
 const port_io = root.serial;
@@ -6,69 +7,47 @@ const tcp = @import("tcp.zig");
 const dns = @import("dns.zig");
 const timer = @import("../drivers/timer.zig");
 
-var http_req_buf: [512]u8 = undefined;
+var http_req_buf: [1024]u8 = undefined;
 
 pub const DEFAULT_PORT: u16 = 80;
 
-pub fn fetchBuffer(host: []const u8, path: []const u8, dst_port: u16, out_buf: []u8) ?usize {
-    var host_ip: [4]u8 = undefined;
-    if (parseIp(host)) |ip| {
-        host_ip = ip;
-    } else {
-        const resolved = dns.resolve(host) orelse {
-            port_io.serialWrite("[HTTP] Failed to resolve host: ");
-            port_io.serialWrite(host);
-            port_io.serialWrite("\n");
-            return null;
-        };
-        host_ip = resolved;
-    }
+pub const BufferedResponse = struct {
+    len: usize,
+    clean_eof: bool,
+};
 
-    const conn = tcp.connect(host_ip, dst_port) orelse {
-        port_io.serialWrite("[HTTP] No free connection slots\n");
-        return null;
-    };
-
-    if (!tcp.waitEstablished(conn, 500)) {
-        port_io.serialWrite("[HTTP] Connection failed\n");
-        tcp.disconnect(conn);
-        return null;
-    }
-
-    const req_len = buildRequest(host, path) orelse {
-        port_io.serialWrite("[HTTP] URL too long\n");
+pub fn fetchBuffer(host: []const u8, path: []const u8, dst_port: u16, secure: bool, out_buf: []u8) !BufferedResponse {
+    const ip_addr = parseIp(host) orelse dns.resolveQuiet(host) orelse return error.HostNotFound;
+    const conn = tcp.connectQuiet(ip_addr, dst_port) orelse return error.NoConnectionSlots;
+    defer {
         tcp.close(conn);
         tcp.disconnect(conn);
-        return null;
-    };
+    }
+    if (!tcp.waitEstablished(conn, 500)) return error.ConnectionFailed;
 
-    tcp.resetState(conn);
+    const req_len = buildRequest(host, path, dst_port, if (secure) 443 else 80, "1.1") orelse return error.InvalidHttpRequest;
+    if (secure) {
+        const result = try @import("https.zig").fetch(conn, host, http_req_buf[0..req_len], out_buf);
+        return .{ .len = result.len, .clean_eof = result.clean_eof };
+    }
     tcp.send(conn, http_req_buf[0..req_len]);
 
-    const response_deadline = timer.tickCount() +% 1500;
-    var last_len: usize = 0;
-    var last_progress = timer.ticks;
-    while (timer.tickCount() < response_deadline and (conn.state == .established or conn.state == .close_wait)) {
-        net.poll();
-        if (conn.rx_len != last_len) {
-            last_len = conn.rx_len;
-            last_progress = timer.ticks;
-        } else if (last_len > 0 and (conn.state == .close_wait or timer.ticks -% last_progress > 200)) {
-            break;
+    const start = timer.tickCount();
+    var last_progress = start;
+    var count: usize = 0;
+    while (count < out_buf.len) {
+        const n = tcp.receive(conn, out_buf[count..]);
+        count += n;
+        if (conn.state == .close_wait) {
+            return .{ .len = count, .clean_eof = conn.rx_len == 0 };
         }
+        const now = timer.tickCount();
+        if (n != 0) last_progress = now;
+        if (conn.state != .established or now -% start >= 1500 or now -% last_progress >= 400) break;
+        net.poll();
     }
-
-    var total_copied: usize = 0;
-    if (conn.rx_len > 0) {
-        total_copied = @min(conn.rx_len, out_buf.len);
-        @memcpy(out_buf[0..total_copied], conn.rx_buf[0..total_copied]);
-    }
-
-    tcp.close(conn);
-    tcp.disconnect(conn);
-
-    if (total_copied == 0) return null;
-    return total_copied;
+    if (count == 0) return error.NoResponse;
+    return .{ .len = count, .clean_eof = false };
 }
 
 pub fn httpGet(host: []const u8, path: []const u8) void {
@@ -120,7 +99,7 @@ pub fn httpGetPort(host: []const u8, path: []const u8, dst_port: u16) void {
     net.printIpSerial(host_ip);
     port_io.serialWrite("\n");
 
-    const req_len = buildRequest(host, path) orelse {
+    const req_len = buildRequest(host, path, dst_port, 80, "1.0") orelse {
         vga.setColor(.light_red, .black);
         vga.write("[HTTP] URL too long\n");
         vga.setColor(.white, .black);
@@ -170,28 +149,27 @@ pub fn httpGetPort(host: []const u8, path: []const u8, dst_port: u16) void {
     tcp.disconnect(conn);
 }
 
-/// Serialize "GET <path> HTTP/1.0" into http_req_buf, or null if it won't fit.
-fn buildRequest(host: []const u8, path: []const u8) ?usize {
-    var pos: usize = 0;
-
-    const parts = [_][]const u8{
-        "GET ",
-        path,
-        " HTTP/1.0\r\nHost: ",
-        host,
-        "\r\nUser-Agent: Dillo/3.1 (Zirconium)\r\nAccept: text/html,text/plain,*/*\r\nConnection: close\r\n\r\n",
-    };
-
-    for (parts) |part| {
-        if (pos + part.len > http_req_buf.len) return null;
-        @memcpy(http_req_buf[pos..][0..part.len], part);
-        pos += part.len;
+/// Build an HTTP/1.1 origin-form request, including the port when nonstandard.
+fn buildRequest(host: []const u8, path: []const u8, dst_port: u16, default_port: u16, version: []const u8) ?usize {
+    const url = if (path.len == 0) "/" else path;
+    if (host.len == 0 or url[0] != '/') return null;
+    for (host) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '.' and c != '-') return null;
     }
-
-    return pos;
+    for (url) |c| {
+        if (c <= 0x20 or c >= 0x7f) return null;
+    }
+    var port_buf: [6]u8 = undefined;
+    const explicit_port = if (dst_port == default_port) "" else std.fmt.bufPrint(&port_buf, ":{d}", .{dst_port}) catch return null;
+    const request = std.fmt.bufPrint(
+        &http_req_buf,
+        "GET {s} HTTP/{s}\r\nHost: {s}{s}\r\nUser-Agent: ZirconiumBrowser/1.0\r\nAccept: text/html,application/xhtml+xml,text/plain\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
+        .{ url, version, host, explicit_port },
+    ) catch return null;
+    return request.len;
 }
 
-fn parseIp(host: []const u8) ?[4]u8 {
+pub fn parseIp(host: []const u8) ?[4]u8 {
     var parts: [4]u8 = .{ 0, 0, 0, 0 };
     var part_idx: usize = 0;
     var num: u32 = 0;

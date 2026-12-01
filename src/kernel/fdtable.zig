@@ -73,12 +73,20 @@ pub fn closeAll(t: *task.Task) void {
     }
 }
 
+fn putConsoleChar(t: *const task.Task, ch: u8) void {
+    if (t.console_tty) |id| {
+        @import("../system/tty.zig").get(id).putChar(ch);
+    } else {
+        vga.putChar(ch);
+    }
+}
+
 /// Returns bytes written, or a negative errno.
 pub fn write(t: *task.Task, fd: usize, buf: []const u8) isize {
     const desc = get(t, fd) orelse return -9; // EBADF
     switch (desc) {
         .console => {
-            for (buf) |ch| vga.putChar(ch);
+            for (buf) |ch| putConsoleChar(t, ch);
             // Mirror program output to the serial log: it is the only way to see
             // it in the headless test harness.
             serial.serialWrite(buf);
@@ -131,7 +139,7 @@ pub fn read(t: *task.Task, fd: usize, buf: []u8) isize {
                 };
                 idle_spins = 0;
                 if (ch == '\n' or ch == '\r') {
-                    vga.putChar('\n');
+                    putConsoleChar(t, '\n');
                     buf[count] = '\n';
                     count += 1;
                     break;
@@ -139,16 +147,16 @@ pub fn read(t: *task.Task, fd: usize, buf: []u8) isize {
                 if (ch == 0x08) {
                     if (count > 0) {
                         count -= 1;
-                        vga.putChar(0x08);
-                        vga.putChar(' ');
-                        vga.putChar(0x08);
+                        putConsoleChar(t, 0x08);
+                        putConsoleChar(t, ' ');
+                        putConsoleChar(t, 0x08);
                     }
                     continue;
                 }
                 if (ch < 0x20 or ch >= 0x80) continue;
                 buf[count] = ch;
                 count += 1;
-                vga.putChar(ch);
+                putConsoleChar(t, ch);
             }
             return @intCast(count);
         },

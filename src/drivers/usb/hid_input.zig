@@ -90,6 +90,7 @@ pub fn hidUsageToAscii(key: u8, shift: bool, ctrl: bool, caps: bool, num_lock: b
         0x36 => return if (shift) '<' else ',',
         0x37 => return if (shift) '>' else '.',
         0x38 => return if (shift) '?' else '/',
+        0x3A...0x43 => return keyboard.KEY_F1 + (key - 0x3A),
         // Cursor / navigation keys (dedicated navigation cluster)
         0x49 => return keyboard.KEY_INSERT,
         0x4A => return keyboard.KEY_HOME,

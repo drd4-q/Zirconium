@@ -8,7 +8,7 @@ pub const getDillo = dillo_mod.getBrowser;
 
 pub fn run(args: []const u8) void {
     vga.setColor(.light_cyan, .black);
-    vga.write("\n=== Dillo Web Browser ===\n\n");
+    vga.write("\n=== Zirconium Web ===\n\n");
     vga.setColor(.white, .black);
 
     const dillo = getDillo();
@@ -16,6 +16,12 @@ pub fn run(args: []const u8) void {
         dillo.loadUrl(args);
     } else {
         dillo.loadUrl("about:dillo");
+    }
+
+    if (dillo.status_len > 0) {
+        vga.write("  ");
+        vga.write(dillo.status_buf[0..dillo.status_len]);
+        vga.write("\n\n");
     }
 
     var i: usize = 0;

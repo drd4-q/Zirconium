@@ -13,6 +13,7 @@ const root = @import("root");
 const font = @import("gfx/font.zig");
 const palette = @import("gfx/palette.zig");
 const surface_mod = @import("gfx/surface.zig");
+const virtio_gpu = @import("../drivers/video/virtio_gpu.zig");
 
 const serial = root.serial;
 
@@ -21,6 +22,8 @@ pub const Surface = surface_mod.Surface;
 // ─── Mode state ─────────────────────────────────────────────────────
 
 pub var active: bool = false;
+pub var backend: enum { firmware, pci, virtio_gpu } = .firmware;
+var scanout_dirty: ?virtio_gpu.Rect = null;
 
 /// True once the framebuffer has been checked and may be written to.
 ///
@@ -78,6 +81,7 @@ var dirty_y0: u32 = 0;
 var dirty_x1: u32 = 0;
 var dirty_y1: u32 = 0;
 var has_dirty: bool = false;
+var uniform_clear: ?u32 = null;
 
 /// Number of shadow-to-LFB pushes that actually reached the hardware.
 ///
@@ -218,6 +222,7 @@ fn lfbPut(x: u32, y: u32, rgb: u32) void {
     // there can block the machine for good.
     if (!verified) return;
     lfbPutRaw(x, y, rgb);
+    damageScanout(x, y, x + 1, y + 1);
 }
 
 /// Write a pixel without the verification check.
@@ -431,7 +436,21 @@ pub fn initLinear(addr: u64, width: u32, height: u32, pitch: u32, bpp: u32) bool
     // identity-map.  Map it where it is, so the address can be used as it
     // is.
     if (!mapFbRange(addr, @as(u64, pitch) * height)) return false;
+    bindLinear(addr, width, height, pitch, bpp);
+    backend = .pci;
+    return probeLfbSafe();
+}
+
+/// Bind the guest RAM backing an initialized GPU scanout.
+pub fn initVirtioScanout(output: virtio_gpu.Scanout) void {
+    bindLinear(output.address, output.width, output.height, output.width * 4, 32);
+    backend = .virtio_gpu;
+    verified = true;
+}
+
+fn bindLinear(addr: u64, width: u32, height: u32, pitch: u32, bpp: u32) void {
     fb_mapped = true;
+    verified = false;
 
     fb_addr = addr;
     fb_width = width;
@@ -440,6 +459,11 @@ pub fn initLinear(addr: u64, width: u32, height: u32, pitch: u32, bpp: u32) bool
     fb_bpp = bpp;
     fb_bytes_pp = bpp / 8;
     fb_type = 1; // direct colour
+    fb_red_first = false;
+    boot_width = width;
+    boot_height = height;
+    boot_pitch = pitch;
+    viewport_scaled = false;
     active = true;
 
     // The shadow was sized for the old mode: release it, so that
@@ -452,17 +476,8 @@ pub fn initLinear(addr: u64, width: u32, height: u32, pitch: u32, bpp: u32) bool
     shadow_stride_px = 0;
     using_early_shadow = false;
     has_dirty = false;
-
-    serial.serialWrite("[FB] source=PCI display adapter, ");
-    serial.serialWriteDec(width);
-    serial.serialWrite("x");
-    serial.serialWriteDec(height);
-    serial.serialWrite("x");
-    serial.serialWriteDec(bpp);
-    serial.serialWrite(" at 0x");
-    serial.serialWriteHex(addr);
-    serial.serialWrite("\n");
-    return true;
+    uniform_clear = null;
+    scanout_dirty = null;
 }
 
 pub fn initFromMultiboot(mbi_ptr: u32) void {
@@ -522,6 +537,10 @@ pub fn initFromMultiboot(mbi_ptr: u32) void {
         fb_bpp = @as(u32, @intCast(mbi[108]));
 
         fb_type = @as(u32, @intCast(mbi[109]));
+        if (fb_type != 1) {
+            serial.serialWrite("[FB] Multiboot did not supply a direct-colour framebuffer\n");
+            return;
+        }
 
         // Channel field positions, six bytes.  The spec puts them at 110, but
         // GRUB's `struct multiboot_info` is not packed: the union holding them
@@ -689,14 +708,17 @@ fn probeLfb() bool {
     serial.serialWriteHex(@truncate(fb_addr));
     serial.serialWrite("...\n");
     const saved = lfbGet(0, 0);
-    lfbPutRaw(0, 0, 0x00FF00FF);
+    const pattern: u32 = if (fb_bytes_pp == 2) 0x00F800F8 else 0x00FF00FF;
+    lfbPutRaw(0, 0, pattern);
     const readback = lfbGet(0, 0);
     lfbPutRaw(0, 0, saved);
-    if (readback == 0x00FF00FF) {
+    if (readback == pattern) {
         serial.serialWrite("[FB] probe OK: LFB is readable and writable\n");
         return true;
     }
-    serial.serialWrite("[FB] probe MISMATCH: wrote 0x00FF00FF, read 0x");
+    serial.serialWrite("[FB] probe MISMATCH: wrote 0x");
+    serial.serialWriteHex(pattern);
+    serial.serialWrite(", read 0x");
     serial.serialWriteHex(readback);
     serial.serialWrite("\n[FB] probe SKIP: LFB is not backed by the reported address\n");
     return false;
@@ -726,6 +748,7 @@ pub fn testPattern() void {
             lfbPut(x, y, color);
         }
     }
+    present();
     // Read back a pixel from each band and compare.
     var ok: u32 = 0;
     var bad: u32 = 0;
@@ -734,7 +757,7 @@ pub fn testPattern() void {
     while (band < 8) : (band += 1) {
         const x = (fb_width * band) / 8 + 1;
         if (x >= fb_width) continue;
-        const expect = bar_colors[band];
+        const expect = if (fb_bytes_pp == 2) bar_colors[band] & 0xF8FCF8 else bar_colors[band];
         const got = lfbGet(x, y);
         if (got == expect) {
             ok += 1;
@@ -825,6 +848,7 @@ pub fn rawPixel(x: u32, y: u32) u32 {
 
 pub fn markDirtyRect(x: u32, y: u32, w: u32, h: u32) void {
     if (w == 0 or h == 0) return;
+    uniform_clear = null;
     // Saturating: a wrapping x1 would shrink the rect instead of growing it.
     const x1 = x +| w;
     const y1 = y +| h;
@@ -846,8 +870,38 @@ fn markDirty(x: u32, y: u32) void {
     markDirtyRect(x, y, 1, 1);
 }
 
+fn damageScanout(x0: u32, y0: u32, x1: u32, y1: u32) void {
+    if (backend != .virtio_gpu) return;
+    var rect: virtio_gpu.Rect = .{ .x = x0, .y = y0, .width = x1 - x0, .height = y1 - y0 };
+    if (scanout_dirty) |old| {
+        rect.x = @min(x0, old.x);
+        rect.y = @min(y0, old.y);
+        rect.width = @max(x1, old.x + old.width) - rect.x;
+        rect.height = @max(y1, old.y + old.height) - rect.y;
+    }
+    scanout_dirty = rect;
+}
+
+/// Publish direct framebuffer updates such as a software cursor.
+pub fn present() void {
+    const rect = scanout_dirty orelse return;
+    // Syscalls and exception handlers can draw too. Leave their accumulated
+    // damage for the next deferred poll instead of waiting in an interrupt.
+    if (!canWaitForScanout()) return;
+    scanout_dirty = null;
+    virtio_gpu.present(rect.x, rect.y, rect.width, rect.height);
+}
+
+fn canWaitForScanout() bool {
+    const flags = asm volatile ("pushfq; popq %[flags]"
+        : [flags] "=r" (-> u64),
+    );
+    return flags & (1 << 9) != 0;
+}
+
 /// Copy the dirty shadow region to the real framebuffer in bulk.
 pub fn flush() void {
+    defer present();
     if (!has_dirty or shadow_pixels == 0) return;
     // The framebuffer has not been checked yet: the console keeps
     // rendering into the shadow buffer and nothing is pushed out.
@@ -860,6 +914,8 @@ pub fn flush() void {
     const max_y = if (boot_height != 0) @min(fb_height, boot_height) else fb_height;
     const x1 = @min(dirty_x1, max_x);
     const y1 = @min(dirty_y1, max_y);
+    const clear_color = uniform_clear;
+    uniform_clear = null;
     has_dirty = false;
     if (x0 >= x1 or y0 >= y1) return;
     // The shadow can be smaller than the current geometry: clear() falls back to
@@ -890,6 +946,17 @@ pub fn flush() void {
         serial.serialWriteDec(fb_bpp);
         serial.serialWrite("\n");
     }
+    if (clear_color) |color| {
+        if (scanout_dirty == null and x0 == 0 and y0 == 0 and x1 == boot_width and y1 == boot_height and
+            virtio_gpu.accelerationActive() and canWaitForScanout() and virtio_gpu.clear(color))
+        {
+            // Keep RAM reads (including the software cursor) in sync with the
+            // host texture. The device does not need another upload.
+            const backing: [*]u32 = @ptrFromInt(fb_addr);
+            @memset(backing[0 .. @as(usize, x1) * y1], color);
+            return;
+        }
+    }
     var y: u32 = y0;
     while (y < y1) : (y += 1) {
         const row_off = shadowIndex(x0, y);
@@ -916,6 +983,7 @@ pub fn flush() void {
             }
         }
     }
+    damageScanout(x0, y0, x1, y1);
 }
 
 pub fn fillRect(px: u32, py: u32, pw: u32, ph: u32, r: u8, g: u8, b: u8) void {
@@ -958,6 +1026,7 @@ pub fn fillRect(px: u32, py: u32, pw: u32, ph: u32, r: u8, g: u8, b: u8) void {
             }
         }
     }
+    damageScanout(x0, y0, x1, y1);
 }
 
 /// Blit a 0x00RRGGBB pixel buffer into the shadow, scaled to fit a rectangle.
@@ -1183,6 +1252,11 @@ pub const FbSurface = struct {
         const py = row * @as(u32, @intCast(font.GLYPH_H));
         if (px + @as(u32, @intCast(font.GLYPH_W)) > fb_width or
             py + @as(u32, @intCast(font.GLYPH_H)) > fb_height) return;
+        if (ch == palette.rgb_cell) {
+            const c = palette.split(palette.rgb332(fg, bg));
+            fillRect(px, py, char_w, char_h, c.r, c.g, c.b);
+            return;
+        }
         const fg_rgb = palette.rgb(fg);
         const bg_rgb = palette.rgb(bg);
         const c = palette.split(fg_rgb);
@@ -1204,6 +1278,7 @@ pub fn clearTo(r: u8, g: u8, b: u8) void {
     if (shadowUsable()) {
         @memset(shadow[0..shadow_pixels], col);
         markDirtyRect(0, 0, fb_width, fb_height);
+        uniform_clear = col;
         return;
     }
     // No shadow: paint the LFB directly.

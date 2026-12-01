@@ -57,6 +57,7 @@
   },
 
   "boot": {
+    "gui": false,
     "$comment": [
       "The boot sequence, in order.",
       "",

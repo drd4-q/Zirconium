@@ -6,15 +6,14 @@ const mouse = @import("../drivers/mouse.zig");
 const kb = @import("../drivers/keyboard.zig");
 const timer = @import("../drivers/timer.zig");
 const pmm = root.pmm;
-const vfs = @import("../fs/vfs.zig");
-const net = @import("../net/mod.zig");
-const scheduler = root.scheduler;
 const tty_mod = @import("tty.zig");
-const dillo_prog = @import("../programs/dillo.zig");
+const browser_view = @import("gui_browser.zig");
 
-const TITLE_H: i32 = 18;
+const TITLE_H: i32 = 24;
 const BORDER: i32 = 1;
-const TASKBAR_H: i32 = 26;
+const TASKBAR_H: i32 = 32;
+const WORKSPACE_COUNT = 4;
+const GAP: i32 = 10;
 const MAX_WINDOWS: usize = 12;
 
 const ContentType = enum(u8) {
@@ -31,54 +30,47 @@ const ContentType = enum(u8) {
 const Window = struct {
     x: i32 = 0,
     y: i32 = 0,
-    w: i32 = 200,
-    h: i32 = 140,
-    saved_x: i32 = 0,
-    saved_y: i32 = 0,
-    saved_w: i32 = 200,
-    saved_h: i32 = 140,
-    is_maximized: bool = false,
-    title: [32]u8 = undefined,
-    title_len: usize = 0,
+    w: i32 = 0,
+    h: i32 = 0,
+    workspace: usize = 0,
+    title: []const u8 = "",
     content: ContentType = .about,
-    tty_id: u8 = 1,
+    tty_id: u8 = 0,
+    open: bool = false,
     focused: bool = false,
-    visible: bool = true,
+    visible: bool = false,
 };
 
-var windows: [MAX_WINDOWS]Window = undefined;
-var num_windows: usize = 0;
-var drag_index: i32 = -1;
-var drag_mode: enum { none, moving, resizing } = .none;
-var drag_off_x: i32 = 0;
-var drag_off_y: i32 = 0;
-var prev_left: bool = false;
-var prev_right: bool = false;
-var drag_button: enum { none, left, right } = .none;
-var cursor_drawn: bool = false;
+const Workspace = struct {
+    focus: ?usize = null,
+    zoom: bool = false,
+};
+
+var windows: [MAX_WINDOWS]Window = @splat(.{});
+var workspaces: [WORKSPACE_COUNT]Workspace = @splat(.{});
+var workspace: usize = 0;
+var initialized = false;
+var cursor_drawn = false;
 var cursor_x: i32 = 0;
 var cursor_y: i32 = 0;
-var next_clock_tick: u64 = 0;
-var next_gui_tty: u8 = 1;
+var start_menu_open = false;
+var status_message: ?[]const u8 = null;
 
-// Start menu state
-var start_menu_open: bool = false;
-const START_BTN_X: i32 = 4;
-const START_BTN_W: i32 = 64;
-const START_BTN_H: i32 = 20;
-const MENU_ITEM_H: i32 = 22;
-const MENU_W: i32 = 210;
-const MENU_ITEMS_COUNT: usize = 9;
-const menu_items = [_][]const u8{
-    "[w] Dillo Web Browser",
-    "[>] New Terminal (tty+1)",
-    "[*] Clock & Uptime",
-    "[@] System Monitor",
-    "[#] Calculator",
-    "[=] Notepad",
-    "[+] Program Launcher",
-    "[i] About Zirconium",
-    "[x] Exit to Shell",
+fn activeWorkspace() *Workspace {
+    return &workspaces[workspace];
+}
+
+const MENU_ITEM_H: i32 = 24;
+const MENU_W: i32 = 232;
+const menu_items = [_]struct { key: u8, label: []const u8, content: ContentType }{
+    .{ .key = 't', .label = "T  Terminal", .content = .terminal },
+    .{ .key = 'b', .label = "B  Web browser", .content = .dillo },
+    .{ .key = 'n', .label = "N  Notes", .content = .notepad },
+    .{ .key = 's', .label = "S  System monitor", .content = .system },
+    .{ .key = 'k', .label = "K  Clock", .content = .clock },
+    .{ .key = 'c', .label = "C  Calculator", .content = .calculator },
+    .{ .key = 'p', .label = "P  Program paths", .content = .launcher },
+    .{ .key = 'h', .label = "H  Workspace shortcuts", .content = .about },
 };
 
 // Calculator window state
@@ -97,101 +89,144 @@ var note_cur_line: usize = 0;
 
 // ----- Window management -----
 
-fn createWindow(c: ContentType, x: i32, y: i32, w: i32, h: i32, title: []const u8, tty_id: u8) void {
-    if (num_windows >= MAX_WINDOWS) return;
-    const win = &windows[num_windows];
-    win.* = .{};
-    win.content = c;
-    win.x = x;
-    win.y = y;
-    win.w = w;
-    win.h = h;
-    win.saved_x = x;
-    win.saved_y = y;
-    win.saved_w = w;
-    win.saved_h = h;
-    win.is_maximized = false;
-    win.tty_id = tty_id;
-    win.title_len = @min(title.len, 32);
-    @memcpy(win.title[0..win.title_len], title[0..win.title_len]);
-    win.focused = true;
-    win.visible = true;
-    allFocused(num_windows);
-    num_windows += 1;
+fn createWindow(content: ContentType, title: []const u8, tty_id: u8) void {
+    for (&windows, 0..) |*win, i| {
+        if (win.open) continue;
+        win.* = .{ .open = true, .workspace = workspace, .content = content, .title = title, .tty_id = tty_id };
+        activeWorkspace().zoom = false;
+        focusPane(i);
+        return;
+    }
 }
 
-fn openOrCreateWindow(c: ContentType) void {
-    const sw = @as(i32, @intCast(fb.fb_width));
-    const sh = @as(i32, @intCast(fb.fb_height));
+const terminal_titles = [_][]const u8{ "Terminal / tty1", "Terminal / tty2", "Terminal / tty3" };
 
-    if (c == .terminal) {
-        const assigned_tty = next_gui_tty;
-        next_gui_tty = (next_gui_tty % (@as(u8, @intCast(tty_mod.MAX_TTYS)) - 1)) + 1;
-
-        var title_buf: [32]u8 = undefined;
-        const prefix = "Terminal (tty";
-        @memcpy(title_buf[0..prefix.len], prefix);
-        title_buf[prefix.len] = '0' + assigned_tty;
-        title_buf[prefix.len + 1] = ')';
-        const title_len = prefix.len + 2;
-
-        const offset_x: i32 = 30 + @as(i32, @intCast((num_windows % 5) * 20));
-        const offset_y: i32 = 40 + @as(i32, @intCast((num_windows % 5) * 20));
-        createWindow(.terminal, offset_x, offset_y, 440, 270, title_buf[0..title_len], assigned_tty);
+fn openOrCreateWindow(content: ContentType) void {
+    if (content == .terminal) {
+        for (1..tty_mod.MAX_TTYS) |id| {
+            for (&windows) |*win| {
+                if (win.open and win.content == .terminal and win.tty_id == id) break;
+            } else {
+                createWindow(.terminal, terminal_titles[id - 1], @intCast(id));
+                return;
+            }
+        }
+        status_message = "All terminal panes are in use";
         return;
     }
 
-    var i: usize = 0;
-    while (i < num_windows) : (i += 1) {
-        if (windows[i].content == c) {
-            windows[i].visible = true;
-            allFocused(i);
+    for (&windows, 0..) |*win, i| {
+        if (win.open and win.content == content) {
+            switchWorkspace(win.workspace);
+            focusPane(i);
             return;
         }
     }
 
-    switch (c) {
-        .terminal => {},
-        .dillo => createWindow(.dillo, 50, 40, 520, 340, "Dillo Web Browser", 0),
-        .calculator => createWindow(.calculator, sw - 210, 50, 180, 190, "Calculator", 0),
-        .notepad => createWindow(.notepad, @divTrunc(sw, 2) - 140, @divTrunc(sh, 3), 280, 200, "Notepad", 0),
-        .launcher => createWindow(.launcher, 50, 90, 300, 200, "Program Launcher", 0),
-        .system => createWindow(.system, sw - 220, 50, 200, 160, "System Monitor", 0),
-        .clock => createWindow(.clock, 50, 50, 180, 120, "Clock", 0),
-        .about => createWindow(.about, @divTrunc(sw, 2) - 120, @divTrunc(sh, 4), 240, 140, "Welcome", 0),
+    createWindow(content, switch (content) {
+        .terminal => unreachable,
+        .dillo => "Web browser",
+        .calculator => "Calculator",
+        .notepad => "Notes",
+        .launcher => "Program paths",
+        .system => "System Monitor",
+        .clock => "Clock",
+        .about => "Workspace shortcuts",
+    }, 0);
+}
+
+fn focusPane(index: usize) void {
+    activeWorkspace().focus = index;
+}
+
+fn switchWorkspace(target: usize) void {
+    workspace = target;
+    start_menu_open = false;
+    status_message = null;
+}
+
+fn closePane(index: usize) void {
+    windows[index].open = false;
+    activeWorkspace().focus = null;
+    activeWorkspace().zoom = false;
+}
+
+fn cycleFocus() void {
+    const previous = activeWorkspace().focus orelse MAX_WINDOWS - 1;
+    for (1..MAX_WINDOWS + 1) |step| {
+        const index = (previous + step) % MAX_WINDOWS;
+        if (windows[index].open and windows[index].workspace == workspace) {
+            focusPane(index);
+            return;
+        }
     }
 }
 
-fn topmostAt(gx: i32, gy: i32) i32 {
-    var best: i32 = -1;
-    var i: usize = 0;
-    while (i < num_windows) : (i += 1) {
-        if (!windows[i].visible) continue;
-        if (gx >= windows[i].x and gx < windows[i].x + windows[i].w and
-            gy >= windows[i].y and gy < windows[i].y + windows[i].h)
-        {
-            best = @intCast(i);
-        }
-    }
-    if (best >= 0 and !windows[@intCast(best)].focused) {
-        var k: usize = 0;
-        while (k < num_windows) : (k += 1) {
-            if (windows[k].focused and
-                gx >= windows[k].x and gx < windows[k].x + windows[k].w and
-                gy >= windows[k].y and gy < windows[k].y + windows[k].h)
-            {
-                return @intCast(k);
-            }
-        }
-    }
-    return best;
+fn movePane() void {
+    const index = activeWorkspace().focus orelse return;
+    const target = (workspace + 1) % workspaces.len;
+    windows[index].workspace = target;
+    activeWorkspace().focus = null;
+    activeWorkspace().zoom = false;
+    switchWorkspace(target);
+    focusPane(index);
 }
 
-fn allFocused(fi: usize) void {
-    var i: usize = 0;
-    while (i < num_windows) : (i += 1) {
-        windows[i].focused = (i == fi);
+fn arrangePanes() void {
+    const state = activeWorkspace();
+    var members: [MAX_WINDOWS]usize = undefined;
+    var count: usize = 0;
+    for (&windows, 0..) |*win, index| {
+        win.visible = false;
+        win.focused = false;
+        if (!win.open or win.workspace != workspace) continue;
+        members[count] = index;
+        count += 1;
     }
+    if (count == 0) return;
+    const focused = state.focus orelse members[0];
+    state.focus = focused;
+
+    const width: i32 = @intCast(fb.fb_width);
+    const height: i32 = @as(i32, @intCast(fb.fb_height)) - TASKBAR_H;
+    const max_cols = @max(1, @divTrunc(width - GAP, 232 + GAP));
+    const max_rows = @max(1, @divTrunc(height - GAP, 184 + GAP));
+    const capacity: usize = @intCast(max_cols * max_rows);
+    const focus_position = std.mem.indexOfScalar(usize, members[0..count], focused) orelse unreachable;
+    const page = focus_position / capacity * capacity;
+    const shown = if (state.zoom) members[focus_position..][0..1] else members[page..@min(page + capacity, count)];
+    const cells: i32 = @intCast(shown.len);
+    var cols: i32 = 1;
+    while (cols * cols < cells and cols < max_cols) cols += 1;
+    cols = @max(cols, @divTrunc(cells + max_rows - 1, max_rows));
+    const rows = @divTrunc(cells + cols - 1, cols);
+    const vertical_space = height - GAP * (rows + 1);
+
+    for (shown, 0..) |index, order| {
+        const i: i32 = @intCast(order);
+        const row = @divTrunc(i, cols);
+        const col = @mod(i, cols);
+        const row_cols = @min(cols, cells - row * cols);
+        const horizontal_space = width - GAP * (row_cols + 1);
+        const win = &windows[index];
+        const split = cells == 2 and row_cols == 2 and width >= 780;
+        const main_width = @divTrunc(horizontal_space * 2, 3);
+        const left = if (split and col == 1) main_width else @divTrunc(col * horizontal_space, row_cols);
+        const right = if (split and col == 0) main_width else @divTrunc((col + 1) * horizontal_space, row_cols);
+        win.x = GAP * (col + 1) + left;
+        win.y = GAP * (row + 1) + @divTrunc(row * vertical_space, rows);
+        win.w = right - left;
+        win.h = @divTrunc((row + 1) * vertical_space, rows) - @divTrunc(row * vertical_space, rows);
+        win.visible = true;
+        win.focused = index == focused;
+    }
+}
+
+fn paneAt(x: i32, y: i32) ?usize {
+    for (&windows, 0..) |*win, i| {
+        if (win.visible and x >= win.x and x < win.x + win.w and y >= win.y and y < win.y + win.h) return i;
+    }
+    return null;
 }
 
 // ----- Cursor (High-Contrast Arrow Pointer with Crisp Border) -----
@@ -294,6 +329,7 @@ fn drawCursor() void {
     saveCursorBg(cursor_x, cursor_y);
     drawCursorShape();
     cursor_drawn = true;
+    fb.present();
 }
 
 // ----- Drawing Helpers -----
@@ -313,116 +349,82 @@ fn fmtDec(val: u64, buf: []u8) []const u8 {
     return buf[i..];
 }
 
+fn drawPaneText(win: *const Window, x: u32, y: u32, value: []const u8, fr: u8, fg: u8, blue: u8, br: u8, bg: u8, bb: u8) void {
+    const right: u32 = @intCast(win.x + win.w - BORDER);
+    const bottom: u32 = @intCast(win.y + win.h - BORDER);
+    if (x >= right or y + 16 > bottom) return;
+    fb.drawString(x, y, value[0..@min(value.len, (right - x) / 8)], fr, fg, blue, br, bg, bb);
+}
+
+fn browserBounds(win: *const Window) browser_view.Bounds {
+    return .{
+        .x = win.x + BORDER,
+        .y = win.y + TITLE_H,
+        .w = win.w - 2 * BORDER,
+        .h = win.h - TITLE_H - BORDER,
+        .focused = win.focused,
+    };
+}
+
 fn drawWindowBody(win: *Window) void {
-    const body_y = win.y + TITLE_H + BORDER;
+    const body_y = win.y + TITLE_H;
     const body_h = win.h - TITLE_H - BORDER;
-    const body_color: u32 = 0x1A1C23;
+    const body_color: u32 = 0x1A201E;
     fb.fillRect(@intCast(win.x + BORDER), @intCast(body_y), @intCast(win.w - 2 * BORDER), @intCast(body_h), @intCast((body_color >> 16) & 0xFF), @intCast((body_color >> 8) & 0xFF), @intCast(body_color & 0xFF));
 
     const tx = win.x + 8;
     var line_y = body_y + 6;
 
     switch (win.content) {
-        .dillo => {
-            const dillo = dillo_prog.getDillo();
-
-            // Navigation toolbar (URL input + Go button)
-            fb.fillRect(@intCast(win.x + 6), @intCast(body_y + 4), @intCast(win.w - 12), 24, 30, 36, 50);
-            fb.drawRectBorder(@intCast(win.x + 6), @intCast(body_y + 4), @intCast(win.w - 12), 24, 1, 60, 80, 120);
-
-            // Nav buttons [<] [>] [R]
-            fb.drawString(@intCast(win.x + 10), @intCast(body_y + 8), "< > R", 180, 200, 240, 30, 36, 50);
-
-            // URL input box
-            const url_box_x = win.x + 58;
-            const url_box_w = win.w - 110;
-            fb.fillRect(@intCast(url_box_x), @intCast(body_y + 6), @intCast(url_box_w), 20, 18, 22, 32);
-            fb.drawRectBorder(@intCast(url_box_x), @intCast(body_y + 6), @intCast(url_box_w), 20, 1, 70, 95, 140);
-            if (dillo.raw_url_len > 0) {
-                fb.drawString(@intCast(url_box_x + 6), @intCast(body_y + 8), dillo.raw_url_buf[0..dillo.raw_url_len], 255, 255, 255, 18, 22, 32);
-            }
-            if (win.focused) {
-                fb.drawString(@intCast(url_box_x + 6 + @as(i32, @intCast(dillo.raw_url_len)) * 8), @intCast(body_y + 8), "|", 100, 200, 255, 18, 22, 32);
-            }
-
-            // Go Button
-            const go_x = win.x + win.w - 46;
-            fb.fillRect(@intCast(go_x), @intCast(body_y + 6), 38, 20, 40, 80, 150);
-            fb.drawRectBorder(@intCast(go_x), @intCast(body_y + 6), 38, 20, 1, 80, 130, 220);
-            fb.drawString(@intCast(go_x + 8), @intCast(body_y + 8), "Go", 255, 255, 255, 40, 80, 150);
-
-            // Bookmarks toolbar
-            const bmy = body_y + 32;
-            fb.drawString(@intCast(win.x + 10), @intCast(bmy), "[ Home ]", 140, 200, 255, 26, 28, 35);
-            fb.drawString(@intCast(win.x + 85), @intCast(bmy), "[ Kernel ]", 140, 200, 255, 26, 28, 35);
-            fb.drawString(@intCast(win.x + 175), @intCast(bmy), "[ Local Disk ]", 140, 200, 255, 26, 28, 35);
-            fb.drawString(@intCast(win.x + 295), @intCast(bmy), "[ ACME ]", 140, 200, 255, 26, 28, 35);
-
-            // HTML Web page display area
-            const view_y = body_y + 52;
-            const view_h = body_h - 74;
-            fb.fillRect(@intCast(win.x + 6), @intCast(view_y), @intCast(win.w - 12), @intCast(view_h), 16, 20, 30);
-            fb.drawRectBorder(@intCast(win.x + 6), @intCast(view_y), @intCast(win.w - 12), @intCast(view_h), 1, 40, 50, 70);
-
-            var dy = view_y + 6;
-            var idx: usize = 0;
-            while (idx < dillo.doc.line_count and dy < view_y + view_h - 18) : (idx += 1) {
-                const col = dillo.doc.line_colors[idx];
-                fb.drawString(@intCast(win.x + 12), @intCast(dy), dillo.doc.lines[idx][0..dillo.doc.line_lens[idx]], @intCast((col >> 16) & 0xFF), @intCast((col >> 8) & 0xFF), @intCast(col & 0xFF), 16, 20, 30);
-                dy += 18;
-            }
-
-            // Status bar at bottom
-            const sty = win.y + win.h - 18;
-            fb.fillRect(@intCast(win.x + 6), @intCast(sty), @intCast(win.w - 12), 14, 12, 14, 20);
-            if (dillo.status_len > 0) {
-                fb.drawString(@intCast(win.x + 10), @intCast(sty - 1), dillo.status_buf[0..dillo.status_len], 140, 220, 140, 12, 14, 20);
-            }
-        },
+        .dillo => browser_view.draw(browserBounds(win)),
         .clock => {
             var tbuf: [32]u8 = undefined;
             timer.formatTime(tbuf[0..9]);
-            fb.drawString(@intCast(tx), @intCast(line_y), tbuf[0..8], 240, 240, 240, 26, 28, 35);
+            drawPaneText(win, @intCast(tx), @intCast(line_y), tbuf[0..8], 240, 240, 240, 26, 32, 30);
             line_y += 22;
-            fb.drawString(@intCast(tx), @intCast(line_y), "Uptime: ", 170, 170, 170, 26, 28, 35);
+            drawPaneText(win, @intCast(tx), @intCast(line_y), "Uptime: ", 170, 170, 170, 26, 32, 30);
             const up = fmtDec(timer.ticks / 100, tbuf[0..]);
-            fb.drawString(@intCast(tx + 64), @intCast(line_y), up, 140, 220, 140, 26, 28, 35);
-            fb.drawString(@intCast(tx + 64 + @as(i32, @intCast(up.len)) * 8), @intCast(line_y), " sec", 120, 120, 120, 26, 28, 35);
+            drawPaneText(win, @intCast(tx + 64), @intCast(line_y), up, 140, 220, 140, 26, 32, 30);
+            drawPaneText(win, @intCast(tx + 64 + @as(i32, @intCast(up.len)) * 8), @intCast(line_y), " sec", 120, 120, 120, 26, 32, 30);
             line_y += 22;
-            fb.drawString(@intCast(tx), @intCast(line_y), "Timer: 100 Hz PIT", 150, 180, 200, 26, 28, 35);
+            drawPaneText(win, @intCast(tx), @intCast(line_y), "Timer: 100 Hz LAPIC", 150, 180, 200, 26, 32, 30);
         },
         .system => {
             var tbuf: [32]u8 = undefined;
-            fb.drawString(@intCast(tx), @intCast(line_y), "Pages Free: ", 180, 180, 180, 26, 28, 35);
+            drawPaneText(win, @intCast(tx), @intCast(line_y), "Pages Free: ", 180, 180, 180, 26, 32, 30);
             const free = fmtDec(pmm.free_pages, tbuf[0..]);
-            fb.drawString(@intCast(tx + 96), @intCast(line_y), free, 120, 220, 120, 26, 28, 35);
+            drawPaneText(win, @intCast(tx + 96), @intCast(line_y), free, 120, 220, 120, 26, 32, 30);
             line_y += 20;
-            fb.drawString(@intCast(tx), @intCast(line_y), "Total Pages:", 180, 180, 180, 26, 28, 35);
+            drawPaneText(win, @intCast(tx), @intCast(line_y), "Total Pages:", 180, 180, 180, 26, 32, 30);
             const total = fmtDec(pmm.total_pages, tbuf[0..]);
-            fb.drawString(@intCast(tx + 96), @intCast(line_y), total, 140, 180, 240, 26, 28, 35);
+            drawPaneText(win, @intCast(tx + 96), @intCast(line_y), total, 140, 180, 240, 26, 32, 30);
             line_y += 20;
-            fb.drawString(@intCast(tx), @intCast(line_y), "Resolution: ", 180, 180, 180, 26, 28, 35);
+            drawPaneText(win, @intCast(tx), @intCast(line_y), "Resolution: ", 180, 180, 180, 26, 32, 30);
             const rw = fmtDec(fb.fb_width, tbuf[0..]);
-            fb.drawString(@intCast(tx + 96), @intCast(line_y), rw, 220, 220, 120, 26, 28, 35);
+            drawPaneText(win, @intCast(tx + 96), @intCast(line_y), rw, 220, 220, 120, 26, 32, 30);
             line_y += 20;
-            fb.drawString(@intCast(tx), @intCast(line_y), "Mouse: (", 180, 180, 180, 26, 28, 35);
+            drawPaneText(win, @intCast(tx), @intCast(line_y), "Mouse: (", 180, 180, 180, 26, 32, 30);
             const mxv = fmtDec(@as(u64, @intCast(mouse.mx)), tbuf[0..]);
-            const myv = fmtDec(@as(u64, @intCast(mouse.my)), tbuf[0..]);
+            var ybuf: [32]u8 = undefined;
+            const myv = fmtDec(@as(u64, @intCast(mouse.my)), &ybuf);
             var xpos = tx + 64;
-            fb.drawString(@intCast(xpos), @intCast(line_y), mxv, 220, 220, 120, 26, 28, 35);
+            drawPaneText(win, @intCast(xpos), @intCast(line_y), mxv, 220, 220, 120, 26, 32, 30);
             xpos += @as(i32, @intCast(mxv.len)) * 8;
-            fb.drawString(@intCast(xpos), @intCast(line_y), ",", 180, 180, 180, 26, 28, 35);
+            drawPaneText(win, @intCast(xpos), @intCast(line_y), ",", 180, 180, 180, 26, 32, 30);
             xpos += 8;
-            fb.drawString(@intCast(xpos), @intCast(line_y), myv, 220, 220, 120, 26, 28, 35);
+            drawPaneText(win, @intCast(xpos), @intCast(line_y), myv, 220, 220, 120, 26, 32, 30);
             xpos += @as(i32, @intCast(myv.len)) * 8;
-            fb.drawString(@intCast(xpos), @intCast(line_y), ")", 180, 180, 180, 26, 28, 35);
+            drawPaneText(win, @intCast(xpos), @intCast(line_y), ")", 180, 180, 180, 26, 32, 30);
         },
         .terminal => {
             fb.fillRect(@intCast(win.x + BORDER), @intCast(body_y), @intCast(win.w - 2 * BORDER), @intCast(body_h), 12, 14, 18);
             const cur_tty = tty_mod.get(win.tty_id);
 
-            const vis_cols = @min(cur_tty.cols, @as(usize, @intCast(@divTrunc(win.w - 2 * BORDER - 8, 8))));
+            const vis_cols = @min(cur_tty.cols, @as(usize, @intCast(@divTrunc(win.w - 8 - BORDER, 8))));
             const vis_rows = @min(cur_tty.rows, @as(usize, @intCast(@divTrunc(body_h - 8, 16))));
+
+            const row_start = (cur_tty.cursor_row + 1) -| vis_rows;
+            const col_start = @min(cur_tty.cursor_col, cur_tty.cols - 1) + 1 -| vis_cols;
 
             const vga_colors = [_]u32{
                 0x000000, 0x0000AA, 0x00AA00, 0x00AAAA,
@@ -436,33 +438,40 @@ fn drawWindowBody(win: *Window) void {
                 const py = body_y + 4 + @as(i32, @intCast(r * 16));
                 var c: usize = 0;
                 while (c < vis_cols) : (c += 1) {
-                    const entry = cur_tty.buffer[r][c];
+                    const entry = cur_tty.buffer[row_start + r][col_start + c];
                     const ch: u8 = @intCast(entry & 0xFF);
                     const fg_idx: usize = @intCast((entry >> 8) & 0x0F);
                     const bg_idx: usize = @intCast((entry >> 12) & 0x0F);
+                    const px = tx + @as(i32, @intCast(c * 8));
+
+                    const palette = root.vga.gfx_mod.palette;
+                    if (ch == palette.rgb_cell) {
+                        const rgb = palette.split(palette.rgb332(@intCast(fg_idx), @intCast(bg_idx)));
+                        fb.fillRect(@intCast(px), @intCast(py), 8, 16, rgb.r, rgb.g, rgb.b);
+                        continue;
+                    }
 
                     const fg_col = vga_colors[fg_idx];
                     const bg_col = if (bg_idx == 0) 0x0C0E12 else vga_colors[bg_idx];
 
-                    const px = tx + @as(i32, @intCast(c * 8));
                     fb.drawGlyph(@intCast(px), @intCast(py), if (ch == 0) ' ' else ch, @intCast((fg_col >> 16) & 0xFF), @intCast((fg_col >> 8) & 0xFF), @intCast(fg_col & 0xFF), @intCast((bg_col >> 16) & 0xFF), @intCast((bg_col >> 8) & 0xFF), @intCast(bg_col & 0xFF));
                 }
             }
 
             // Draw cursor in TTY terminal
-            if (win.focused and cur_tty.cursor_row < vis_rows and cur_tty.cursor_col < vis_cols) {
-                const cpx = tx + @as(i32, @intCast(cur_tty.cursor_col * 8));
-                const cpy = body_y + 4 + @as(i32, @intCast(cur_tty.cursor_row * 16));
-                fb.drawString(@intCast(cpx), @intCast(cpy), "_", 240, 240, 240, 12, 14, 18);
+            if (win.focused and cur_tty.cursor_row < row_start + vis_rows and cur_tty.cursor_col < col_start + vis_cols) {
+                const cpx = tx + @as(i32, @intCast((cur_tty.cursor_col - col_start) * 8));
+                const cpy = body_y + 4 + @as(i32, @intCast((cur_tty.cursor_row - row_start) * 16));
+                drawPaneText(win, @intCast(cpx), @intCast(cpy), "_", 240, 240, 240, 12, 14, 18);
             }
         },
         .calculator => {
             fb.fillRect(@intCast(win.x + 8), @intCast(body_y + 6), @intCast(win.w - 16), 24, 10, 12, 16);
             fb.drawRectBorder(@intCast(win.x + 8), @intCast(body_y + 6), @intCast(win.w - 16), 24, 1, 60, 80, 120);
             if (calc_len > 0) {
-                fb.drawString(@intCast(win.x + 14), @intCast(body_y + 10), calc_display[0..calc_len], 240, 240, 140, 10, 12, 16);
+                drawPaneText(win, @intCast(win.x + 14), @intCast(body_y + 10), calc_display[0..calc_len], 240, 240, 140, 10, 12, 16);
             } else {
-                fb.drawString(@intCast(win.x + 14), @intCast(body_y + 10), "0", 180, 180, 180, 10, 12, 16);
+                drawPaneText(win, @intCast(win.x + 14), @intCast(body_y + 10), "0", 180, 180, 180, 10, 12, 16);
             }
 
             const btn_labels = [_][]const u8{
@@ -481,7 +490,7 @@ fn drawWindowBody(win: *Window) void {
                     fb.fillRect(@intCast(bx), @intCast(by), 32, 22, 40, 48, 62);
                     fb.drawRectBorder(@intCast(bx), @intCast(by), 32, 22, 1, 70, 85, 110);
                     const idx = row * 4 + col;
-                    fb.drawString(@intCast(bx + 12), @intCast(by + 3), btn_labels[idx], 240, 240, 240, 40, 48, 62);
+                    drawPaneText(win, @intCast(bx + 12), @intCast(by + 3), btn_labels[idx], 240, 240, 240, 40, 48, 62);
                 }
             }
         },
@@ -491,549 +500,384 @@ fn drawWindowBody(win: *Window) void {
             while (i <= note_cur_line and i < NOTE_MAX_LINES) : (i += 1) {
                 const ny = body_y + 6 + @as(i32, @intCast(i * 18));
                 if (note_lens[i] > 0) {
-                    fb.drawString(@intCast(tx), @intCast(ny), note_lines[i][0..note_lens[i]], 230, 230, 230, 18, 22, 28);
+                    drawPaneText(win, @intCast(tx), @intCast(ny), note_lines[i][0..note_lens[i]], 230, 230, 230, 18, 22, 28);
                 }
                 if (i == note_cur_line and win.focused) {
-                    fb.drawString(@intCast(tx + @as(i32, @intCast(note_lens[i])) * 8), @intCast(ny), "|", 140, 200, 255, 18, 22, 28);
+                    drawPaneText(win, @intCast(tx + @as(i32, @intCast(note_lens[i])) * 8), @intCast(ny), "|", 140, 200, 255, 18, 22, 28);
                 }
             }
         },
         .launcher => {
-            fb.drawString(@intCast(tx), @intCast(line_y), "FAT16 Programs (/mnt/disk):", 120, 200, 255, 26, 28, 35);
+            drawPaneText(win, @intCast(tx), @intCast(line_y), "Run with exec from a terminal", 120, 200, 255, 26, 32, 30);
             line_y += 20;
 
             const progs = [_][]const u8{
-                "1. /mnt/disk/hello.exe (Win32 PE)",
-                "2. /mnt/disk/hello_linux (Linux ELF)",
-                "3. /mnt/disk/busybox (Multi-call)",
+                "/mnt/disk/hello.exe",
+                "/mnt/disk/hello_linux",
+                "/mnt/disk/busybox",
             };
             for (progs) |p| {
-                fb.drawString(@intCast(tx), @intCast(line_y), p, 200, 200, 200, 26, 28, 35);
+                drawPaneText(win, @intCast(tx), @intCast(line_y), p, 200, 200, 200, 26, 32, 30);
                 line_y += 18;
             }
-            line_y += 6;
-            fb.drawString(@intCast(tx), @intCast(line_y), "Open Terminal (tty1) to run them!", 140, 220, 140, 26, 28, 35);
         },
         .about => {
-            fb.drawString(@intCast(tx), @intCast(line_y), "Zirconium OS GUI v0.4.0", 100, 200, 255, 26, 28, 35);
-            line_y += 22;
-            fb.drawString(@intCast(tx), @intCast(line_y), "Click 'Apps' for menu.", 200, 200, 200, 26, 28, 35);
-            line_y += 20;
-            fb.drawString(@intCast(tx), @intCast(line_y), "Drag windows by titlebar.", 180, 180, 180, 26, 28, 35);
-            line_y += 20;
-            fb.drawString(@intCast(tx), @intCast(line_y), "Resize: drag bottom-right.", 140, 220, 140, 26, 28, 35);
-            line_y += 20;
-            fb.drawString(@intCast(tx), @intCast(line_y), "Press Esc to exit GUI.", 220, 160, 120, 26, 28, 35);
+            const shortcuts = [_][]const u8{
+                "F1-F4  Switch workspace",
+                "F5     Next pane",
+                "F6     Zoom or restore",
+                "F7     Close pane",
+                "F8     Applications",
+                "F9     Open terminal",
+                "F10    Move to next workspace",
+                "Esc    Return to shell",
+            };
+            for (shortcuts) |line| {
+                drawPaneText(win, @intCast(tx), @intCast(line_y), line, 225, 231, 222, 26, 32, 30);
+                line_y += 18;
+            }
         },
     }
+}
 
-    // Draw bottom-right resize grip
-    const rx = win.x + win.w - 12;
-    const ry = win.y + win.h - 12;
-    fb.fillRect(@intCast(rx + 6), @intCast(ry + 6), 2, 2, 140, 170, 210);
-    fb.fillRect(@intCast(rx + 2), @intCast(ry + 6), 2, 2, 140, 170, 210);
-    fb.fillRect(@intCast(rx + 6), @intCast(ry + 2), 2, 2, 140, 170, 210);
+const background: u32 = 0x151918;
+const panel: u32 = 0x202725;
+const ink: u32 = 0xE1E7DE;
+const muted: u32 = 0xA0ADA3;
+const accent: u32 = 0xDDB574;
+const border: u32 = 0x4B5D53;
+
+fn rgbR(rgb: u32) u8 {
+    return @truncate(rgb >> 16);
+}
+fn rgbG(rgb: u32) u8 {
+    return @truncate(rgb >> 8);
+}
+fn rgbB(rgb: u32) u8 {
+    return @truncate(rgb);
+}
+
+fn fill(x: i32, y: i32, w: i32, h: i32, color: u32) void {
+    fb.fillRect(@intCast(x), @intCast(y), @intCast(w), @intCast(h), rgbR(color), rgbG(color), rgbB(color));
+}
+
+fn label(x: i32, y: i32, value: []const u8, fg: u32, bg: u32) void {
+    fb.drawString(@intCast(x), @intCast(y), value, rgbR(fg), rgbG(fg), rgbB(fg), rgbR(bg), rgbG(bg), rgbB(bg));
 }
 
 fn drawWindow(win: *Window) void {
-    if (!win.visible) return;
-    const border_color: u32 = if (win.focused) 0x4080E0 else 0x404450;
-    fb.drawRectBorder(@intCast(win.x), @intCast(win.y), @intCast(win.w), @intCast(win.h), @intCast(BORDER), @intCast((border_color >> 16) & 0xFF), @intCast((border_color >> 8) & 0xFF), @intCast(border_color & 0xFF));
-
-    const bar_color: u32 = if (win.focused) 0x24488A else 0x303440;
-    fb.fillRect(@intCast(win.x + BORDER), @intCast(win.y + BORDER), @intCast(win.w - 2 * BORDER), @intCast(TITLE_H - BORDER), @intCast((bar_color >> 16) & 0xFF), @intCast((bar_color >> 8) & 0xFF), @intCast(bar_color & 0xFF));
-    const title_color: u32 = if (win.focused) 0xFFFFFF else 0xB0B0C0;
-    fb.drawString(@intCast(win.x + 6), @intCast(win.y + BORDER + 2), win.title[0..win.title_len], @intCast((title_color >> 16) & 0xFF), @intCast((title_color >> 8) & 0xFF), @intCast(title_color & 0xFF), @intCast((bar_color >> 16) & 0xFF), @intCast((bar_color >> 8) & 0xFF), @intCast(bar_color & 0xFF));
-
-    // Maximize / Restore button [□]
-    const max_x = win.x + win.w - 34;
-    const max_y = win.y + 2;
-    fb.fillRect(@intCast(max_x), @intCast(max_y), 14, 14, 50, 90, 150);
-    fb.drawRectBorder(@intCast(max_x), @intCast(max_y), 14, 14, 1, 100, 150, 220);
-    fb.fillRect(@intCast(max_x + 3), @intCast(max_y + 3), 8, 8, 220, 230, 255);
-
-    // Close button [X]
-    const close_x = win.x + win.w - 18;
-    const close_y = win.y + 2;
-    fb.fillRect(@intCast(close_x), @intCast(close_y), 14, 14, 180, 50, 50);
-    fb.drawString(@intCast(close_x + 3), @intCast(close_y - 1), "x", 255, 255, 255, 180, 50, 50);
-
+    const frame = if (win.focused) accent else border;
+    const title_bg: u32 = if (win.focused) 0x393124 else panel;
+    fill(win.x, win.y, win.w, win.h, frame);
+    fill(win.x + BORDER, win.y + BORDER, win.w - 2 * BORDER, TITLE_H - BORDER, title_bg);
+    const title_chars: usize = @intCast(@divTrunc(win.w - 66, 8));
+    label(win.x + 10, win.y + 4, win.title[0..@min(win.title.len, title_chars)], if (win.focused) accent else ink, title_bg);
+    label(win.x + win.w - 44, win.y + 4, if (activeWorkspace().zoom) "-" else "+", muted, title_bg);
+    label(win.x + win.w - 20, win.y + 4, "x", muted, title_bg);
     drawWindowBody(win);
+}
+
+fn menuTop() i32 {
+    return barY() - @as(i32, @intCast(menu_items.len)) * MENU_ITEM_H - 12;
+}
+
+fn menuLeft() i32 {
+    return @min(START_BTN_X, @as(i32, @intCast(fb.fb_width)) - MENU_W - GAP);
 }
 
 fn drawStartMenu() void {
     if (!start_menu_open) return;
-    const ty = @as(i32, @intCast(fb.fb_height)) - TASKBAR_H;
-    const menu_h = @as(i32, @intCast(MENU_ITEMS_COUNT * MENU_ITEM_H + 28));
-    const my = ty - menu_h - 2;
-
-    fb.fillRect(START_BTN_X, @intCast(my), @as(u32, @intCast(MENU_W)), @as(u32, @intCast(menu_h)), 24, 28, 38);
-    fb.drawRectBorder(START_BTN_X, @intCast(my), @as(u32, @intCast(MENU_W)), @as(u32, @intCast(menu_h)), 2, 70, 110, 180);
-
-    // Menu Header
-    fb.fillRect(START_BTN_X + 2, @intCast(my + 2), @as(u32, @intCast(MENU_W - 4)), 20, 36, 50, 80);
-    fb.drawString(START_BTN_X + 8, @intCast(my + 4), "=== Applications ===", 100, 220, 255, 36, 50, 80);
-
-    var i: usize = 0;
-    while (i < MENU_ITEMS_COUNT) : (i += 1) {
-        const item_y = my + 24 + @as(i32, @intCast(i * MENU_ITEM_H));
-        const hovered = (mouse.mx >= START_BTN_X and mouse.mx < START_BTN_X + MENU_W and
-            mouse.my >= item_y and mouse.my < item_y + MENU_ITEM_H);
-
-        if (hovered) {
-            fb.fillRect(START_BTN_X + 3, @intCast(item_y), @as(u32, @intCast(MENU_W - 6)), @as(u32, @intCast(MENU_ITEM_H - 2)), 50, 90, 160);
-            fb.drawString(START_BTN_X + 8, @intCast(item_y + 2), menu_items[i], 255, 255, 255, 50, 90, 160);
-        } else {
-            fb.drawString(START_BTN_X + 8, @intCast(item_y + 2), menu_items[i], 200, 210, 230, 24, 28, 38);
-        }
+    const y = menuTop();
+    const height = barY() - y - 4;
+    const x = menuLeft();
+    fill(x, y, MENU_W, height, border);
+    fill(x + 1, y + 1, MENU_W - 2, height - 2, panel);
+    for (menu_items, 0..) |item, i| {
+        const item_y = y + 4 + @as(i32, @intCast(i)) * MENU_ITEM_H;
+        const hovered = mouse.mx >= x and mouse.mx < x + MENU_W and mouse.my >= item_y and mouse.my < item_y + MENU_ITEM_H;
+        const bg = if (hovered) 0x39433D else panel;
+        fill(x + 1, item_y, MENU_W - 2, MENU_ITEM_H, bg);
+        label(x + 10, item_y + 2, item.label, ink, bg);
     }
 }
+
+fn barY() i32 {
+    return @as(i32, @intCast(fb.fb_height)) - TASKBAR_H;
+}
+
+const WORKSPACE_X: i32 = 12;
+const WORKSPACE_W: i32 = 36;
+const START_BTN_X: i32 = WORKSPACE_X + WORKSPACE_W * WORKSPACE_COUNT + 12;
+const START_BTN_W: i32 = 72;
 
 fn drawTaskbar() void {
-    const ty = @as(i32, @intCast(fb.fb_height)) - TASKBAR_H;
-    fb.fillRect(0, @intCast(ty), fb.fb_width, @as(u32, @intCast(TASKBAR_H)), 18, 20, 28);
-    fb.fillRect(0, @intCast(ty), fb.fb_width, 2, 60, 90, 150);
+    const y = barY();
+    const width: i32 = @intCast(fb.fb_width);
+    fill(0, y, width, TASKBAR_H, panel);
+    fill(0, y, width, 1, border);
 
-    // Start / Apps button
-    const btn_bg: u32 = if (start_menu_open) 0x3068C0 else 0x253B60;
-    fb.fillRect(START_BTN_X, @intCast(ty + 3), @as(u32, @intCast(START_BTN_W)), @as(u32, @intCast(START_BTN_H)), @intCast((btn_bg >> 16) & 0xFF), @intCast((btn_bg >> 8) & 0xFF), @intCast(btn_bg & 0xFF));
-    fb.drawRectBorder(START_BTN_X, @intCast(ty + 3), @as(u32, @intCast(START_BTN_W)), @as(u32, @intCast(START_BTN_H)), 1, 80, 140, 230);
-    fb.drawString(START_BTN_X + 8, @intCast(ty + 6), "[ Apps ]", 240, 240, 255, @intCast((btn_bg >> 16) & 0xFF), @intCast((btn_bg >> 8) & 0xFF), @intCast(btn_bg & 0xFF));
-
-    // Taskbar app buttons
-    var btn_x: i32 = START_BTN_X + START_BTN_W + 12;
-    var i: usize = 0;
-    while (i < num_windows) : (i += 1) {
-        if (!windows[i].visible) continue;
-        const wbtn_bg: u32 = if (windows[i].focused) 0x304870 else 0x1E2430;
-        fb.fillRect(@intCast(btn_x), @intCast(ty + 3), 96, @as(u32, @intCast(START_BTN_H)), @intCast((wbtn_bg >> 16) & 0xFF), @intCast((wbtn_bg >> 8) & 0xFF), @intCast(wbtn_bg & 0xFF));
-        fb.drawRectBorder(@intCast(btn_x), @intCast(ty + 3), 96, @as(u32, @intCast(START_BTN_H)), 1, 60, 80, 110);
-        const slen = @min(windows[i].title_len, 11);
-        fb.drawString(@intCast(btn_x + 6), @intCast(ty + 6), windows[i].title[0..slen], 210, 220, 240, @intCast((wbtn_bg >> 16) & 0xFF), @intCast((wbtn_bg >> 8) & 0xFF), @intCast(wbtn_bg & 0xFF));
-        btn_x += 104;
+    for (workspaces, 0..) |_, i| {
+        const x = WORKSPACE_X + @as(i32, @intCast(i)) * WORKSPACE_W;
+        var occupied = false;
+        for (&windows) |*win| {
+            if (win.open and win.workspace == i) {
+                occupied = true;
+                break;
+            }
+        }
+        const bg = if (workspace == i) accent else panel;
+        const fg = if (workspace == i) background else ink;
+        fill(x, y + 5, WORKSPACE_W - 4, TASKBAR_H - 10, bg);
+        const caption = [2]u8{ '1' + @as(u8, @intCast(i)), if (occupied) '.' else ' ' };
+        label(x + 8, y + 8, &caption, fg, bg);
     }
+    const apps_bg = if (start_menu_open) accent else panel;
+    label(START_BTN_X + 4, y + 8, "F8 Apps", if (start_menu_open) background else accent, apps_bg);
 
-    drawTaskbarClock();
+    const hint_x = START_BTN_X + START_BTN_W + 8;
+    const hints = status_message orelse "F5 Focus  F6 Zoom  F7 Close  F9 Terminal  F10 Move";
+    const available = @max(0, @divTrunc(width - hint_x - 88, 8));
+    label(hint_x, y + 8, hints[0..@min(hints.len, @as(usize, @intCast(available)))], muted, panel);
+
+    var clock: [9]u8 = undefined;
+    timer.formatTime(&clock);
+    label(width - 76, y + 8, clock[0..8], ink, panel);
     drawStartMenu();
-}
-
-fn drawTaskbarClock() void {
-    const ty = @as(i32, @intCast(fb.fb_height)) - TASKBAR_H;
-    var tbuf: [32]u8 = undefined;
-    timer.formatTime(tbuf[0..9]);
-    const time_width = 9 * 8;
-    const xpos_time: i32 = @as(i32, @intCast(fb.fb_width)) - @as(i32, @intCast(time_width)) - 12;
-    fb.fillRect(@intCast(xpos_time - 4), @intCast(ty + 4), @as(u32, @intCast(time_width + 8)), @as(u32, @intCast(TASKBAR_H - 8)), 18, 20, 28);
-    fb.drawString(@intCast(xpos_time), @intCast(ty + 6), tbuf[0..8], 140, 220, 140, 18, 20, 28);
-}
-
-fn drawDesktopRect(px: i32, py: i32, pw: i32, ph: i32) void {
-    const x0: i32 = if (px < 0) 0 else px;
-    const y0: i32 = if (py < 0) 0 else py;
-    const x1: i32 = @min(px + pw, @as(i32, @intCast(fb.fb_width)));
-    const y1: i32 = @min(py + ph, @as(i32, @intCast(fb.fb_height)));
-    const h = fb.fb_height;
-    var y: i32 = y0;
-    while (y < y1) : (y += 1) {
-        const t: u32 = @intCast(y);
-        const r: u8 = @intCast(16 + @as(u32, (t * 2) / (h + 1)));
-        const g: u8 = @intCast(22 + @as(u32, (t * 3) / (h + 1)));
-        const b: u8 = @intCast(38 + @as(u32, (t * 6) / (h + 1)));
-        if (x1 > x0) fb.fillRect(@intCast(x0), @intCast(y), @intCast(x1 - x0), 1, r, g, b);
-    }
-}
-
-fn drawDesktop() void {
-    drawDesktopRect(0, 0, @intCast(fb.fb_width), @intCast(fb.fb_height));
-}
-
-fn winIntersects(rx: i32, ry: i32, rw: i32, rh: i32, w: *const Window) bool {
-    return w.x < rx + rw and rx < w.x + w.w and w.y < ry + rh and ry < w.y + w.h;
-}
-
-fn redrawRect(rx: i32, ry: i32, rw: i32, rh: i32) void {
-    if (rw <= 0 or rh <= 0) return;
-    drawDesktopRect(rx, ry, rw, rh);
-    var i: usize = 0;
-    while (i < num_windows) : (i += 1) {
-        if (!windows[i].visible) continue;
-        if (windows[i].focused) continue;
-        if (winIntersects(rx, ry, rw, rh, &windows[i])) drawWindow(&windows[i]);
-    }
-    i = 0;
-    while (i < num_windows) : (i += 1) {
-        if (!windows[i].visible) continue;
-        if (!windows[i].focused) continue;
-        if (winIntersects(rx, ry, rw, rh, &windows[i])) drawWindow(&windows[i]);
-    }
-    const taskbar_y = @as(i32, @intCast(fb.fb_height)) - TASKBAR_H;
-    if (ry + rh > taskbar_y or start_menu_open) drawTaskbar();
 }
 
 fn redrawAll() void {
     restoreCursor();
-    drawDesktop();
-    var i: usize = 0;
-    while (i < num_windows) : (i += 1) {
-        if (!windows[i].focused) drawWindow(&windows[i]);
+    arrangePanes();
+    fill(0, 0, @intCast(fb.fb_width), @intCast(fb.fb_height), background);
+    for (&windows) |*win| {
+        if (win.visible) drawWindow(win);
     }
-    i = 0;
-    while (i < num_windows) : (i += 1) {
-        if (windows[i].focused) drawWindow(&windows[i]);
+    if (activeWorkspace().focus == null) {
+        const height = @divTrunc(barY(), 2);
+        label(@divTrunc(@as(i32, @intCast(fb.fb_width)) - 240, 2), height, "F9 Terminal  /  F8 Apps", muted, background);
     }
     drawTaskbar();
     fb.flush();
     drawCursor();
 }
 
-fn clockWindow() ?*Window {
-    var i: usize = 0;
-    while (i < num_windows) : (i += 1) {
-        if (windows[i].visible and windows[i].content == .clock) return &windows[i];
-    }
-    return null;
-}
-
 fn redrawWindowOnly(win: *Window) void {
-    if (!win.visible) return;
     restoreCursor();
     drawWindow(win);
+    drawStartMenu();
     fb.flush();
     drawCursor();
 }
 
-fn focusedWindow() ?*Window {
-    var i: usize = 0;
-    while (i < num_windows) : (i += 1) {
-        if (windows[i].visible and windows[i].focused) return &windows[i];
+fn handlePaneKey(fwin: *Window, k: u8) void {
+    if (fwin.content == .terminal) {
+        const cur_tty = tty_mod.get(fwin.tty_id);
+        cur_tty.view_cols = @min(cur_tty.cols, @as(usize, @intCast(@divTrunc(fwin.w - 8 - BORDER, 8))));
+        if (k == '\n' or k == '\r') restoreCursor();
+        if (cur_tty.handleKey(k)) {
+            if (k == '\n' or k == '\r') redrawAll() else redrawWindowOnly(fwin);
+        }
+    } else if (fwin.content == .dillo) {
+        restoreCursor();
+        _ = browser_view.handleKey(browserBounds(fwin), k);
+        redrawWindowOnly(fwin);
+    } else if (fwin.content == .notepad) {
+        if (k == '\n' or k == '\r') {
+            if (note_cur_line < NOTE_MAX_LINES - 1) {
+                note_cur_line += 1;
+                redrawWindowOnly(fwin);
+            }
+        } else if (k == 0x08) {
+            if (note_lens[note_cur_line] > 0) {
+                note_lens[note_cur_line] -= 1;
+                redrawWindowOnly(fwin);
+            } else if (note_cur_line > 0) {
+                note_cur_line -= 1;
+                redrawWindowOnly(fwin);
+            }
+        } else if (k >= 0x20 and k < 0x7F and note_lens[note_cur_line] < NOTE_LINE_LEN - 1) {
+            note_lines[note_cur_line][note_lens[note_cur_line]] = k;
+            note_lens[note_cur_line] += 1;
+            redrawWindowOnly(fwin);
+        }
     }
-    return null;
 }
 
-// ----- Public Entry Point -----
+fn clickPane(w: *Window, px: i32, py: i32) void {
+    // Body interaction for Dillo browser
+    if (w.content == .dillo) {
+        restoreCursor();
+        browser_view.click(browserBounds(w), px, py);
+    } else if (w.content == .calculator) {
+        const body_y = w.y + TITLE_H;
+        var row: usize = 0;
+        while (row < 4) : (row += 1) {
+            var col: usize = 0;
+            while (col < 4) : (col += 1) {
+                const bx = w.x + 10 + @as(i32, @intCast(col * 38));
+                const by = body_y + 36 + @as(i32, @intCast(row * 28));
+                if (px >= bx and px < bx + 32 and py >= by and py < by + 22) {
+                    const bidx = row * 4 + col;
+                    handleCalcClick(bidx);
+                }
+            }
+        }
+    }
+}
 
-pub fn run() void {
-    if (!fb.active) {
-        vga.setColor(.light_red, .black);
-        vga.write("  GUI requires a framebuffer (no text mode).\n");
-        vga.setColor(.white, .black);
+fn toggleZoom() void {
+    const state = activeWorkspace();
+    if (state.focus != null) state.zoom = !state.zoom;
+}
+
+fn handleShortcut(key: u8) bool {
+    status_message = null;
+    switch (key) {
+        kb.KEY_F1...kb.KEY_F4 => switchWorkspace(key - kb.KEY_F1),
+        kb.KEY_F5 => cycleFocus(),
+        kb.KEY_F6 => toggleZoom(),
+        kb.KEY_F7 => if (activeWorkspace().focus) |index| closePane(index),
+        kb.KEY_F8 => start_menu_open = !start_menu_open,
+        kb.KEY_F9 => {
+            start_menu_open = false;
+            openOrCreateWindow(.terminal);
+        },
+        kb.KEY_F10 => movePane(),
+        else => return false,
+    }
+    redrawAll();
+    return true;
+}
+
+fn handleClick(px: i32, py: i32) void {
+    status_message = null;
+    if (py >= barY()) {
+        if (px >= WORKSPACE_X and px < WORKSPACE_X + WORKSPACE_W * WORKSPACE_COUNT) {
+            switchWorkspace(@intCast(@divTrunc(px - WORKSPACE_X, WORKSPACE_W)));
+        } else if (px >= START_BTN_X and px < START_BTN_X + START_BTN_W) {
+            start_menu_open = !start_menu_open;
+        }
+        redrawAll();
+        return;
+    }
+    if (start_menu_open) {
+        start_menu_open = false;
+        const first_y = menuTop() + 4;
+        if (px >= menuLeft() and px < menuLeft() + MENU_W and py >= first_y) {
+            const index: usize = @intCast(@divTrunc(py - first_y, MENU_ITEM_H));
+            if (index < menu_items.len) openOrCreateWindow(menu_items[index].content);
+        }
+        redrawAll();
         return;
     }
 
+    if (paneAt(px, py)) |index| {
+        const w = &windows[index];
+        focusPane(index);
+        if (py < w.y + TITLE_H) {
+            if (px >= w.x + w.w - 28) {
+                closePane(index);
+            } else if (px >= w.x + w.w - 52) {
+                toggleZoom();
+            }
+        } else {
+            clickPane(w, px, py);
+        }
+        redrawAll();
+    }
+}
+
+fn initializeWorkspace() void {
+    if (initialized) return;
+    initialized = true;
     tty_mod.init();
 
-    num_windows = 0;
-    drag_index = -1;
-    drag_mode = .none;
-    prev_left = false;
-    prev_right = false;
-    drag_button = .none;
-    cursor_drawn = false;
+    openOrCreateWindow(.terminal);
+    openOrCreateWindow(.system);
+    cycleFocus();
+    switchWorkspace(1);
+    openOrCreateWindow(.dillo);
+    switchWorkspace(2);
+    openOrCreateWindow(.notepad);
+    switchWorkspace(0);
+}
+
+pub fn run() void {
+    if (!fb.active or fb.fb_width < 320 or fb.fb_height < 240) {
+        vga.write("  GUI requires a framebuffer of at least 320x240.\n");
+        return;
+    }
+
+    initializeWorkspace();
     start_menu_open = false;
-    next_clock_tick = timer.ticks;
-    next_gui_tty = 1;
-
-    calc_len = 0;
-    calc_val1 = 0;
-    calc_op = 0;
-    calc_new_num = true;
-
-    note_cur_line = 0;
-    note_lens = @splat(0);
-    const note_init = "Zirconium Notes";
-    @memcpy(note_lines[0][0..note_init.len], note_init);
-    note_lens[0] = note_init.len;
-
-    const sw = @as(i32, @intCast(fb.fb_width));
-    const sh = @as(i32, @intCast(fb.fb_height));
-
-    drawDesktop();
-
-    createWindow(.about, @divTrunc(sw, 2) - 120, @divTrunc(sh, 4), 240, 140, "Welcome", 0);
-    createWindow(.terminal, 30, 40, 440, 270, "Terminal (tty1)", 1);
-    createWindow(.dillo, 50, 40, 520, 340, "Dillo Web Browser", 0);
-    createWindow(.clock, sw - 190, 40, 160, 110, "Clock", 0);
+    status_message = null;
+    var prev_left = mouse.left_button;
+    var prev_wheel = mouse.wheel;
+    const old_mouse_debug = mouse.debug_log;
+    mouse.debug_log = false;
+    defer mouse.debug_log = old_mouse_debug;
 
     redrawAll();
-    mouse.debug_log = false;
-
+    var next_clock_tick = timer.tickCount() + 100;
     while (true) {
-        // Poll USB HID independently of the keyboard ring.  A composite
-        // receiver can have a key queued while its mouse endpoint is also
-        // completing; relying on keyboard.pollKey() alone can starve mouse
-        // state in the GUI loop.
         mouse.poll();
-
-        if (kb.pollKey()) |k| {
-            if (k == 0x1B) break; // Esc quits GUI
-
-            if (focusedWindow()) |fwin| {
-                if (fwin.content == .terminal) {
-                    const cur_tty = tty_mod.get(fwin.tty_id);
-                    if (cur_tty.handleKey(k)) {
-                        redrawWindowOnly(fwin);
-                    }
-                } else if (fwin.content == .dillo) {
-                    const dillo = dillo_prog.getDillo();
-                    if (k == '\n' or k == '\r') {
-                        dillo.loadUrl(dillo.raw_url_buf[0..dillo.raw_url_len]);
-                        redrawWindowOnly(fwin);
-                    } else if (k == 0x08) {
-                        if (dillo.raw_url_len > 0) {
-                            dillo.raw_url_len -= 1;
-                            redrawWindowOnly(fwin);
-                        }
-                    } else if (k >= 0x20 and k < 0x7F and dillo.raw_url_len < 120) {
-                        dillo.raw_url_buf[dillo.raw_url_len] = k;
-                        dillo.raw_url_len += 1;
-                        redrawWindowOnly(fwin);
-                    }
-                } else if (fwin.content == .notepad) {
-                    if (k == '\n' or k == '\r') {
-                        if (note_cur_line < NOTE_MAX_LINES - 1) {
-                            note_cur_line += 1;
-                            redrawWindowOnly(fwin);
-                        }
-                    } else if (k == 0x08) {
-                        if (note_lens[note_cur_line] > 0) {
-                            note_lens[note_cur_line] -= 1;
-                            redrawWindowOnly(fwin);
-                        } else if (note_cur_line > 0) {
-                            note_cur_line -= 1;
-                            redrawWindowOnly(fwin);
-                        }
-                    } else if (k >= 0x20 and k < 0x7F and note_lens[note_cur_line] < NOTE_LINE_LEN - 1) {
-                        note_lines[note_cur_line][note_lens[note_cur_line]] = k;
-                        note_lens[note_cur_line] += 1;
-                        redrawWindowOnly(fwin);
-                    }
-                }
+        const wheel = mouse.wheel;
+        if (wheel != prev_wheel) {
+            if (paneAt(mouse.mx, mouse.my)) |index| {
+                const win = &windows[index];
+                if (!start_menu_open and win.content == .dillo and
+                    browser_view.scroll(browserBounds(win), std.math.clamp(prev_wheel -% wheel, -32, 32) * 3))
+                    redrawWindowOnly(win);
             }
+            prev_wheel = wheel;
         }
-
-        const px = mouse.mx;
-        const py = mouse.my;
-
-        if (px != cursor_x or py != cursor_y) {
-            if (drag_index >= 0 and @as(usize, @intCast(drag_index)) < num_windows) {
-                const w = &windows[@intCast(drag_index)];
-                const ox = w.x;
-                const oy = w.y;
-                const ow = w.w;
-                const oh = w.h;
-
-                if (drag_mode == .moving) {
-                    w.x = px - drag_off_x;
-                    w.y = py - drag_off_y;
-                    if (w.x < 0) w.x = 0;
-                    if (w.y < 0) w.y = 0;
-                    if (w.x + w.w > sw) w.x = sw - w.w;
-                    if (w.y + w.h > sh - TASKBAR_H) w.y = sh - TASKBAR_H - w.h;
-
-                    if (w.x != ox or w.y != oy) {
-                        restoreCursor();
-                        const rx0 = @min(ox, w.x);
-                        const ry0 = @min(oy, w.y);
-                        const rx1 = @max(ox + w.w, w.x + w.w);
-                        const ry1 = @max(oy + w.h, w.y + w.h);
-                        redrawRect(rx0, ry0, rx1 - rx0, ry1 - ry0);
-                        fb.flush();
-                        drawCursor();
+        if (kb.pollKey()) |key| {
+            if (key == 0x1B) {
+                if (!start_menu_open) {
+                    if (activeWorkspace().focus) |index| {
+                        if (windows[index].content == .dillo and browser_view.cancelAddress()) {
+                            redrawWindowOnly(&windows[index]);
+                            continue;
+                        }
                     }
-                } else if (drag_mode == .resizing) {
-                    const new_w = @max(160, @min(sw - w.x, px - w.x + drag_off_x));
-                    const new_h = @max(80, @min(sh - TASKBAR_H - w.y, py - w.y + drag_off_y));
-
-                    if (new_w != ow or new_h != oh) {
-                        w.w = new_w;
-                        w.h = new_h;
-                        w.saved_w = new_w;
-                        w.saved_h = new_h;
-                        restoreCursor();
-                        const rx0 = w.x;
-                        const ry0 = w.y;
-                        const rw = @max(ow, w.w) + 2;
-                        const rh = @max(oh, w.h) + 2;
-                        redrawRect(rx0, ry0, rw, rh);
-                        fb.flush();
-                        drawCursor();
-                    }
+                    break;
                 }
-            } else {
-                restoreCursor();
-                cursor_x = px;
-                cursor_y = py;
-                saveCursorBg(cursor_x, cursor_y);
-                drawCursorShape();
-                cursor_drawn = true;
-            }
-        }
-
-        const left_pressed = mouse.left_button and !prev_left;
-        const right_pressed = mouse.right_button and !prev_right;
-
-        if (left_pressed or right_pressed) {
-            const ty = sh - TASKBAR_H;
-
-            // Check Start / Apps button click
-            if (px >= START_BTN_X and px < START_BTN_X + START_BTN_W and py >= ty) {
-                start_menu_open = !start_menu_open;
+                start_menu_open = false;
                 redrawAll();
-            } else if (start_menu_open) {
-                const menu_h = @as(i32, @intCast(MENU_ITEMS_COUNT * MENU_ITEM_H + 28));
-                const my = ty - menu_h - 2;
-
-                if (px >= START_BTN_X and px < START_BTN_X + MENU_W and py >= my and py < ty) {
-                    const item_idx = @as(usize, @intCast(@divTrunc(py - (my + 24), MENU_ITEM_H)));
-                    start_menu_open = false;
-                    switch (item_idx) {
-                        0 => openOrCreateWindow(.dillo),
-                        1 => openOrCreateWindow(.terminal),
-                        2 => openOrCreateWindow(.clock),
-                        3 => openOrCreateWindow(.system),
-                        4 => openOrCreateWindow(.calculator),
-                        5 => openOrCreateWindow(.notepad),
-                        6 => openOrCreateWindow(.launcher),
-                        7 => openOrCreateWindow(.about),
-                        8 => break, // Exit GUI
-                        else => {},
+            } else if (!handleShortcut(key)) {
+                if (start_menu_open) {
+                    for (menu_items) |item| {
+                        if (std.ascii.toLower(key) != item.key) continue;
+                        start_menu_open = false;
+                        openOrCreateWindow(item.content);
+                        redrawAll();
+                        break;
                     }
-                    redrawAll();
-                } else {
-                    start_menu_open = false;
-                    redrawAll();
+                } else if (activeWorkspace().focus) |index| {
+                    handlePaneKey(&windows[index], key);
                 }
-            } else if (drag_index < 0) {
-                const hit = topmostAt(px, py);
-                if (hit >= 0) {
-                    allFocused(@intCast(hit));
-                    const w = &windows[@intCast(hit)];
-
-                    // Check [X] close button click
-                    const close_x = w.x + w.w - 18;
-                    const close_y = w.y + 2;
-                    // Check [□] Maximize / Restore button click
-                    const max_x = w.x + w.w - 34;
-                    const max_y = w.y + 2;
-                    // Check Bottom-Right Resize Grip Handle click
-                    const resize_hit = (px >= w.x + w.w - 16 and px <= w.x + w.w and
-                        py >= w.y + w.h - 16 and py <= w.y + w.h);
-
-                    if (px >= close_x and px < close_x + 14 and py >= close_y and py < close_y + 14) {
-                        w.visible = false;
-                        redrawAll();
-                    } else if (px >= max_x and px < max_x + 14 and py >= max_y and py < max_y + 14) {
-                        if (w.is_maximized) {
-                            w.x = w.saved_x;
-                            w.y = w.saved_y;
-                            w.w = w.saved_w;
-                            w.h = w.saved_h;
-                            w.is_maximized = false;
-                        } else {
-                            w.saved_x = w.x;
-                            w.saved_y = w.y;
-                            w.saved_w = w.w;
-                            w.saved_h = w.h;
-                            w.x = 4;
-                            w.y = 4;
-                            w.w = sw - 8;
-                            w.h = sh - TASKBAR_H - 8;
-                            w.is_maximized = true;
-                        }
-                        redrawAll();
-                    } else if (resize_hit) {
-                        drag_index = hit;
-                        drag_mode = .resizing;
-                        drag_button = if (left_pressed) .left else .right;
-                        drag_off_x = w.w - (px - w.x);
-                        drag_off_y = w.h - (py - w.y);
-                        redrawAll();
-                    } else if (py < w.y + TITLE_H) {
-                        drag_index = hit;
-                        drag_mode = .moving;
-                        drag_button = if (left_pressed) .left else .right;
-                        drag_off_x = px - w.x;
-                        drag_off_y = py - w.y;
-                        redrawAll();
-                    } else {
-                        // Body interaction for Dillo browser
-                        if (w.content == .dillo) {
-                            const body_y = w.y + TITLE_H + BORDER;
-                            const dillo = dillo_prog.getDillo();
-
-                            // Click Go button
-                            const go_x = w.x + w.w - 46;
-                            if (px >= go_x and px < go_x + 38 and py >= body_y + 6 and py < body_y + 26) {
-                                dillo.loadUrl(dillo.raw_url_buf[0..dillo.raw_url_len]);
-                                redrawWindowOnly(w);
-                            }
-
-                            // Bookmarks click
-                            const bmy = body_y + 32;
-                            if (py >= bmy and py < bmy + 16) {
-                                if (px >= w.x + 10 and px < w.x + 70) {
-                                    dillo.loadUrl("about:dillo");
-                                    redrawWindowOnly(w);
-                                } else if (px >= w.x + 85 and px < w.x + 155) {
-                                    dillo.loadUrl("about:kernel");
-                                    redrawWindowOnly(w);
-                                } else if (px >= w.x + 175 and px < w.x + 270) {
-                                    dillo.loadUrl("file:///mnt/disk/hello.txt");
-                                    redrawWindowOnly(w);
-                                } else if (px >= w.x + 295 and px < w.x + 390) {
-                                    dillo.loadUrl("http://acme.com/");
-                                    redrawWindowOnly(w);
-                                }
-                            }
-
-                            // Click links in content area
-                            const view_y = body_y + 52;
-                            for (dillo.doc.links[0..dillo.doc.link_count]) |lk| {
-                                const lk_y = view_y + 6 + @as(i32, @intCast(lk.line_idx * 18));
-                                if (py >= lk_y and py < lk_y + 16 and px >= w.x + 12 and px < w.x + w.w - 20) {
-                                    dillo.loadUrl(lk.url[0..lk.url_len]);
-                                    redrawWindowOnly(w);
-                                    break;
-                                }
-                            }
-                        } else if (w.content == .calculator) {
-                            const body_y = w.y + TITLE_H + BORDER;
-                            var row: usize = 0;
-                            while (row < 4) : (row += 1) {
-                                var col: usize = 0;
-                                while (col < 4) : (col += 1) {
-                                    const bx = w.x + 10 + @as(i32, @intCast(col * 38));
-                                    const by = body_y + 36 + @as(i32, @intCast(row * 28));
-                                    if (px >= bx and px < bx + 32 and py >= by and py < by + 22) {
-                                        const bidx = row * 4 + col;
-                                        handleCalcClick(bidx);
-                                        redrawWindowOnly(w);
-                                    }
-                                }
-                            }
-                        }
-                        redrawAll();
-                    }
-                }
-            }
-        } else if (drag_index >= 0) {
-            const held = if (drag_button == .left) mouse.left_button else mouse.right_button;
-            if (!held) {
-                drag_index = -1;
-                drag_mode = .none;
             }
         }
 
-        prev_left = mouse.left_button;
-        prev_right = mouse.right_button;
-
-        if (timer.ticks >= next_clock_tick) {
-            next_clock_tick = timer.ticks + 100;
+        if (mouse.mx != cursor_x or mouse.my != cursor_y) {
             restoreCursor();
-            if (clockWindow()) |w| {
-                redrawRect(w.x, w.y, w.w, w.h);
+            if (start_menu_open) {
+                drawStartMenu();
+                fb.flush();
             }
-            drawTaskbarClock();
+            drawCursor();
+        }
+        if (mouse.left_button and !prev_left) handleClick(mouse.mx, mouse.my);
+        prev_left = mouse.left_button;
+
+        const now = timer.tickCount();
+        if (now >= next_clock_tick) {
+            next_clock_tick = now + 100;
+            restoreCursor();
+            for (&windows) |*win| {
+                if (win.visible and win.content == .clock) drawWindow(win);
+            }
+            drawTaskbar();
             fb.flush();
             drawCursor();
         }
@@ -1041,7 +885,7 @@ pub fn run() void {
         asm volatile ("pause" ::: .{ .memory = true });
     }
 
-    redrawAll();
+    restoreCursor();
     vga.clear();
 }
 

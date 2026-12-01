@@ -1,136 +1,178 @@
 const std = @import("std");
 
+pub const MAX_URL = 512;
+
 pub const Url = struct {
-    protocol: [16]u8 = undefined,
-    protocol_len: usize = 0,
-    host: [64]u8 = undefined,
+    scheme: enum { http, https, file, about },
+    host: [253]u8 = undefined,
     host_len: usize = 0,
-    port: u16 = 80,
-    path: [128]u8 = undefined,
+    port: u16 = 0,
+    path: [MAX_URL]u8 = undefined,
     path_len: usize = 0,
 
-    pub fn parse(raw: []const u8) Url {
-        var u = Url{};
-        if (raw.len == 0) return u;
-
-        var cur = raw;
-
-        // Protocol
-        if (std.mem.indexOf(u8, cur, "://")) |proto_idx| {
-            const p = cur[0..proto_idx];
-            u.protocol_len = @min(p.len, 16);
-            @memcpy(u.protocol[0..u.protocol_len], p[0..u.protocol_len]);
-            cur = cur[proto_idx + 3 ..];
-        } else if (std.mem.startsWith(u8, cur, "about:")) {
-            const p = "about";
-            u.protocol_len = p.len;
-            @memcpy(u.protocol[0..p.len], p);
-            const path_slice = cur[6..];
-            u.path_len = @min(path_slice.len, 128);
-            @memcpy(u.path[0..u.path_len], path_slice[0..u.path_len]);
-            return u;
-        } else {
-            const p = "http";
-            u.protocol_len = p.len;
-            @memcpy(u.protocol[0..p.len], p);
-        }
-
-        // Host and Port
-        var host_end = cur.len;
-        if (std.mem.indexOfScalar(u8, cur, '/')) |slash_idx| {
-            host_end = slash_idx;
-        }
-
-        const host_port = cur[0..host_end];
-        if (std.mem.indexOfScalar(u8, host_port, ':')) |colon_idx| {
-            const h = host_port[0..colon_idx];
-            u.host_len = @min(h.len, 64);
-            @memcpy(u.host[0..u.host_len], h[0..u.host_len]);
-
-            const port_str = host_port[colon_idx + 1 ..];
-            var parsed_port: u32 = 0;
-            for (port_str) |ch| {
-                if (ch >= '0' and ch <= '9') {
-                    // Stop before the u32 can wrap: a URL like
-                    // http://host:99999999999999/ panicked in Debug and, after
-                    // wrapping, could pass the <= 65535 check with a port the
-                    // user never typed.
-                    if (parsed_port > 6553) break;
-                    parsed_port = parsed_port * 10 + (ch - '0');
-                }
-            }
-            if (parsed_port > 0 and parsed_port <= 65535) {
-                u.port = @intCast(parsed_port);
-            }
-        } else {
-            u.host_len = @min(host_port.len, 64);
-            @memcpy(u.host[0..u.host_len], host_port[0..u.host_len]);
-            if (std.mem.eql(u8, u.protocol[0..u.protocol_len], "https")) {
-                u.port = 443;
-            } else {
-                u.port = 80;
-            }
-        }
-
-        // Path
-        if (host_end < cur.len) {
-            const p = cur[host_end..];
-            u.path_len = @min(p.len, 128);
-            @memcpy(u.path[0..u.path_len], p[0..u.path_len]);
-        } else {
-            u.path[0] = '/';
-            u.path_len = 1;
-        }
-
-        return u;
+    pub fn hostname(self: *const Url) []const u8 {
+        return self.host[0..self.host_len];
     }
 
-    pub fn resolveRelative(base: *const Url, rel: []const u8, out_buf: []u8) []const u8 {
-        if (std.mem.indexOf(u8, rel, "://") != null or std.mem.startsWith(u8, rel, "about:")) {
-            const cplen = @min(rel.len, out_buf.len);
-            @memcpy(out_buf[0..cplen], rel[0..cplen]);
-            return out_buf[0..cplen];
+    pub fn target(self: *const Url) []const u8 {
+        return self.path[0..self.path_len];
+    }
+
+    pub fn parse(input: []const u8) ?Url {
+        if (input.len == 0 or input.len > MAX_URL) return null;
+        for (input) |c| {
+            if (c <= 0x20 or c >= 0x7f or c == '\\') return null;
+        }
+        const raw = input[0 .. std.mem.indexOfScalar(u8, input, '#') orelse input.len];
+        if (std.ascii.startsWithIgnoreCase(raw, "about:")) {
+            var result: Url = .{ .scheme = .about };
+            result.setPath(raw[6..]);
+            return result;
+        }
+        if (std.ascii.startsWithIgnoreCase(raw, "file:///")) {
+            var result: Url = .{ .scheme = .file };
+            result.setPath(raw[7..]);
+            return result;
         }
 
-        var pos: usize = 0;
-        const proto = base.protocol[0..base.protocol_len];
-        @memcpy(out_buf[pos..][0..proto.len], proto);
-        pos += proto.len;
-        @memcpy(out_buf[pos..][0..3], "://");
-        pos += 3;
-
-        const host = base.host[0..base.host_len];
-        @memcpy(out_buf[pos..][0..host.len], host);
-        pos += host.len;
-
-        if (base.port != 80 and base.port != 443) {
-            out_buf[pos] = ':';
-            pos += 1;
-            var num = base.port;
-            var num_buf: [8]u8 = undefined;
-            var ni: usize = 0;
-            while (num > 0) : (num /= 10) {
-                num_buf[ni] = @intCast((num % 10) + '0');
-                ni += 1;
-            }
-            while (ni > 0) : (ni -= 1) {
-                out_buf[pos] = num_buf[ni - 1];
-                pos += 1;
-            }
+        var rest = raw;
+        var result: Url = .{ .scheme = .http, .port = 80 };
+        if (std.ascii.startsWithIgnoreCase(raw, "http://")) {
+            rest = raw[7..];
+        } else if (std.ascii.startsWithIgnoreCase(raw, "https://")) {
+            rest = raw[8..];
+            result.scheme = .https;
+            result.port = 443;
+        } else if (std.mem.indexOf(u8, raw, "://") != null) {
+            return null;
         }
 
-        if (rel.len > 0 and rel[0] == '/') {
-            const rlen = @min(rel.len, out_buf.len - pos);
-            @memcpy(out_buf[pos..][0..rlen], rel[0..rlen]);
-            pos += rlen;
+        const end = std.mem.indexOfAny(u8, rest, "/?") orelse rest.len;
+        const authority = rest[0..end];
+        const colon = std.mem.indexOfScalar(u8, authority, ':');
+        const raw_host = authority[0 .. colon orelse authority.len];
+        const host = if (std.mem.endsWith(u8, raw_host, ".")) raw_host[0 .. raw_host.len - 1] else raw_host;
+        if (host.len == 0 or host.len > result.host.len) return null;
+        var labels = std.mem.splitScalar(u8, host, '.');
+        while (labels.next()) |label| {
+            if (label.len == 0 or label.len > 63 or label[0] == '-' or label[label.len - 1] == '-') return null;
+            for (label) |c| {
+                if (!std.ascii.isAlphanumeric(c) and c != '-') return null;
+            }
+        }
+        @memcpy(result.host[0..host.len], host);
+        result.host_len = host.len;
+
+        if (colon) |index| {
+            const digits = authority[index + 1 ..];
+            if (digits.len == 0) return null;
+            for (digits) |digit| {
+                if (!std.ascii.isDigit(digit)) return null;
+            }
+            result.port = std.fmt.parseInt(u16, digits, 10) catch return null;
+            if (result.port == 0) return null;
+        }
+
+        if (end == rest.len) {
+            result.setPath("/");
+        } else if (rest[end] == '?') {
+            result.path[0] = '/';
+            @memcpy(result.path[1..][0 .. rest.len - end], rest[end..]);
+            result.path_len = 1 + rest.len - end;
         } else {
-            out_buf[pos] = '/';
-            pos += 1;
-            const rlen = @min(rel.len, out_buf.len - pos);
-            @memcpy(out_buf[pos..][0..rlen], rel[0..rlen]);
-            pos += rlen;
+            result.setPath(rest[end..]);
+        }
+        return result;
+    }
+
+    fn setPath(self: *Url, path: []const u8) void {
+        @memcpy(self.path[0..path.len], path);
+        self.path_len = path.len;
+    }
+
+    pub fn resolveRelative(base: *const Url, reference: []const u8, out: []u8) ?[]const u8 {
+        const rel = std.mem.trim(u8, reference, " \t\r\n");
+        const first = std.mem.indexOfAny(u8, rel, "/?#") orelse rel.len;
+        if (std.mem.indexOfScalar(u8, rel[0..first], ':') != null) {
+            if (!std.ascii.startsWithIgnoreCase(rel, "http://") and
+                !std.ascii.startsWithIgnoreCase(rel, "https://") and
+                !std.ascii.startsWithIgnoreCase(rel, "file:///") and
+                !std.ascii.startsWithIgnoreCase(rel, "about:")) return null;
+            if (rel.len > out.len or parse(rel) == null) return null;
+            @memcpy(out[0..rel.len], rel);
+            return out[0..rel.len];
+        }
+        if (base.scheme == .about) return null;
+        if (std.mem.startsWith(u8, rel, "//")) {
+            if (base.scheme == .file) return null;
+            const resolved = std.fmt.bufPrint(out, "{s}:{s}", .{ @tagName(base.scheme), rel }) catch return null;
+            _ = parse(resolved) orelse return null;
+            return resolved;
         }
 
-        return out_buf[0..pos];
+        const prefix = switch (base.scheme) {
+            .http, .https => blk: {
+                const standard: u16 = if (base.scheme == .http) 80 else 443;
+                break :blk if (base.port == standard)
+                    std.fmt.bufPrint(out, "{s}://{s}", .{ @tagName(base.scheme), base.hostname() }) catch return null
+                else
+                    std.fmt.bufPrint(out, "{s}://{s}:{d}", .{ @tagName(base.scheme), base.hostname(), base.port }) catch return null;
+            },
+            .file => std.fmt.bufPrint(out, "file://", .{}) catch return null,
+            .about => unreachable,
+        };
+        const path = base.target();
+        const base_path = path[0 .. std.mem.indexOfScalar(u8, path, '?') orelse path.len];
+        if (rel.len == 0 or rel[0] == '#' or rel[0] == '?') {
+            const stem = if (rel.len > 0 and rel[0] == '?') base_path else path;
+            const suffix = std.fmt.bufPrint(out[prefix.len..], "{s}{s}", .{ stem, rel }) catch return null;
+            return out[0 .. prefix.len + suffix.len];
+        }
+        const directory_end = if (std.mem.lastIndexOfScalar(u8, base_path, '/')) |idx| idx + 1 else 0;
+        const directory = if (rel[0] == '/') "" else base_path[0..directory_end];
+        var combined: [MAX_URL]u8 = undefined;
+        const joined = std.fmt.bufPrint(&combined, "{s}{s}", .{ directory, rel }) catch return null;
+        const end = std.mem.indexOfAny(u8, joined, "?#") orelse joined.len;
+        const normalized = normalizePath(joined[0..end], out[prefix.len..]) orelse return null;
+        const len = prefix.len + normalized;
+        if (joined.len - end > out.len - len) return null;
+        @memcpy(out[len..][0 .. joined.len - end], joined[end..]);
+        const resolved = out[0 .. len + joined.len - end];
+        _ = parse(resolved) orelse return null;
+        return resolved;
+    }
+
+    fn normalizePath(path: []const u8, out: []u8) ?usize {
+        if (out.len == 0) return null;
+        out[0] = '/';
+        var len: usize = 1;
+        var segments = std.mem.splitScalar(u8, path[1..], '/');
+        while (segments.next()) |segment| {
+            if (std.mem.eql(u8, segment, ".")) continue;
+            if (std.mem.eql(u8, segment, "..")) {
+                const end = len -| 1;
+                len = (std.mem.lastIndexOfScalar(u8, out[0..end], '/') orelse 0) + 1;
+                continue;
+            }
+            if (segment.len > out.len - len) return null;
+            @memcpy(out[len..][0..segment.len], segment);
+            len += segment.len;
+            if (segments.peek() != null) {
+                if (len == out.len) return null;
+                out[len] = '/';
+                len += 1;
+            }
+        }
+        return len;
     }
 };
+
+test "resolve relative references using the final page address" {
+    const base = Url.parse("http://example.test:8080/docs/sub/index.html?x#old").?;
+    var out: [MAX_URL]u8 = undefined;
+    try std.testing.expectEqualStrings("http://example.test:8080/docs/page.html", Url.resolveRelative(&base, "../page.html", &out).?);
+    try std.testing.expectEqualStrings("http://example.test:8080/docs/sub/index.html?new", Url.resolveRelative(&base, "?new", &out).?);
+    try std.testing.expectEqualStrings("http://cdn.test/a", Url.resolveRelative(&base, "//cdn.test/a", &out).?);
+    try std.testing.expect(Url.parse("http://example.test:123x/") == null);
+    try std.testing.expect(Url.parse("http://example.test/\r\n") == null);
+}

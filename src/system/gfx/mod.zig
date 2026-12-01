@@ -153,29 +153,47 @@ pub fn serialConsole() bool {
     return console.serial_mirror;
 }
 
+const tty = @import("../tty.zig");
+pub var terminal: ?*tty.TTY = null;
+
 pub fn write(str: []const u8) void {
-    console.write(str);
+    if (terminal) |term| {
+        term.write(str);
+        if (serialConsole()) root.serial.serialWrite(str);
+    } else console.write(str);
 }
 
 pub fn putChar(ch: u8) void {
-    console.putChar(ch);
+    putCharMirrored(ch, ch);
+}
+
+/// Use a printable serial equivalent for a graphical console glyph.
+pub fn putCharMirrored(ch: u8, serial_ch: u8) void {
+    if (terminal) |term| {
+        term.putChar(ch);
+        if (serialConsole()) root.serial.serialWrite(&.{serial_ch});
+    } else console.putChar(ch, serial_ch);
 }
 
 pub fn clear() void {
-    console.clear();
+    if (terminal) |term| term.clear() else console.clear();
 }
 
 pub fn getCols() usize {
-    return console.cols;
+    return if (terminal) |term| term.view_cols else console.cols;
 }
 
 pub fn getRows() usize {
-    return console.rows;
+    return if (terminal) |term| term.rows else console.rows;
 }
 
 pub fn setColor(fg_c: Color, bg_c: Color) void {
-    console.fg = @intFromEnum(fg_c);
-    console.bg = @intFromEnum(bg_c);
+    if (terminal) |term| {
+        term.setColor(fg_c, bg_c);
+        return;
+    }
+    console.fg = @backingInt(fg_c);
+    console.bg = @backingInt(bg_c);
     // The scroll paths clear the exposed row with the console's colours, so
     // both surfaces have to know them.
     syncFramebufferBackground();
@@ -184,7 +202,7 @@ pub fn setColor(fg_c: Color, bg_c: Color) void {
 
 pub fn writeDec(value: u64) void {
     if (value == 0) {
-        console.putChar('0');
+        putChar('0');
         return;
     }
     var buf: [20]u8 = undefined;
@@ -196,7 +214,7 @@ pub fn writeDec(value: u64) void {
         v /= 10;
     }
     while (i < 20) : (i += 1) {
-        console.putChar(buf[i]);
+        putChar(buf[i]);
     }
 }
 
@@ -205,7 +223,7 @@ pub fn writeHex(value: u64) void {
     var i: usize = 16;
     while (i > 0) {
         i -= 1;
-        console.putChar(hex[(value >> @intCast(i * 4)) & 0xF]);
+        putChar(hex[(value >> @intCast(i * 4)) & 0xF]);
     }
 }
 
@@ -218,7 +236,7 @@ pub fn writeHexShort(value: u64) void {
         const nibble: u8 = @intCast((value >> @intCast(i * 4)) & 0xF);
         if (nibble != 0 or started or i == 0) {
             started = true;
-            console.putChar(hex[nibble]);
+            putChar(hex[nibble]);
         }
     }
 }

@@ -15,6 +15,14 @@ var dns_query_id: u16 = 0xAAAA;
 const DNS_SRC_PORT: u16 = 43210;
 
 pub fn resolve(hostname: []const u8) ?[4]u8 {
+    return resolveWithTrace(hostname, true);
+}
+
+pub fn resolveQuiet(hostname: []const u8) ?[4]u8 {
+    return resolveWithTrace(hostname, false);
+}
+
+fn resolveWithTrace(hostname: []const u8, trace: bool) ?[4]u8 {
     if (hostname.len == 0 or hostname.len > 253) return null;
 
     dns_rx_len = 0;
@@ -26,13 +34,15 @@ pub fn resolve(hostname: []const u8) ?[4]u8 {
     // packet into dns_rx_buf) the outgoing query could be corrupted in flight.
     const pkt_len = buildQuery(hostname, &dns_tx_buf);
 
-    vga.setColor(.light_cyan, .black);
-    vga.write("[DNS] Resolving ");
-    vga.setColor(.white, .black);
-    vga.write(hostname);
-    vga.setColor(.light_cyan, .black);
-    vga.write("...\n");
-    vga.setColor(.white, .black);
+    if (trace) {
+        vga.setColor(.light_cyan, .black);
+        vga.write("[DNS] Resolving ");
+        vga.setColor(.white, .black);
+        vga.write(hostname);
+        vga.setColor(.light_cyan, .black);
+        vga.write("...\n");
+        vga.setColor(.white, .black);
+    }
 
     port.serialWrite("[DNS] Resolving ");
     port.serialWrite(hostname);
@@ -52,14 +62,16 @@ pub fn resolve(hostname: []const u8) ?[4]u8 {
     }
 
     if (!dns_rx_ready) {
-        vga.setColor(.light_red, .black);
-        vga.write("[DNS] Resolution failed (timeout)\n");
-        vga.setColor(.white, .black);
+        if (trace) {
+            vga.setColor(.light_red, .black);
+            vga.write("[DNS] Resolution failed (timeout)\n");
+            vga.setColor(.white, .black);
+        }
         port.serialWrite("[DNS] Resolution failed (timeout)\n");
         return null;
     }
 
-    const result = parseResponse(dns_rx_buf[0..dns_rx_len]);
+    const result = parseResponse(dns_rx_buf[0..dns_rx_len], trace);
     if (result) |ip| {
         port.serialWrite("[DNS] Resolved to ");
         net.printIpSerial(ip);
@@ -129,25 +141,29 @@ fn buildQuery(hostname: []const u8, buf: []u8) usize {
     return pos;
 }
 
-fn parseResponse(data: []const u8) ?[4]u8 {
+fn parseResponse(data: []const u8, trace: bool) ?[4]u8 {
     if (data.len < 12) return null;
 
     // Check response code
     const rcode = data[3] & 0x0F;
     if (rcode != 0) {
-        vga.setColor(.light_red, .black);
-        vga.write("[DNS] Server error rcode=");
-        vga.writeDec(rcode);
-        vga.write("\n");
-        vga.setColor(.white, .black);
+        if (trace) {
+            vga.setColor(.light_red, .black);
+            vga.write("[DNS] Server error rcode=");
+            vga.writeDec(rcode);
+            vga.write("\n");
+            vga.setColor(.white, .black);
+        }
         return null;
     }
 
     const ancount = (@as(u16, data[6]) << 8) | data[7];
     if (ancount == 0) {
-        vga.setColor(.light_red, .black);
-        vga.write("[DNS] No records found\n");
-        vga.setColor(.white, .black);
+        if (trace) {
+            vga.setColor(.light_red, .black);
+            vga.write("[DNS] No records found\n");
+            vga.setColor(.white, .black);
+        }
         return null;
     }
 
@@ -196,20 +212,24 @@ fn parseResponse(data: []const u8) ?[4]u8 {
 
         if (atype == 1 and rdlength == 4 and pos + 4 <= data.len) {
             const ip: [4]u8 = .{ data[pos], data[pos + 1], data[pos + 2], data[pos + 3] };
-            vga.setColor(.light_green, .black);
-            vga.write("[DNS] Resolved to ");
-            net.printIp(ip);
-            vga.write("\n");
-            vga.setColor(.white, .black);
+            if (trace) {
+                vga.setColor(.light_green, .black);
+                vga.write("[DNS] Resolved to ");
+                net.printIp(ip);
+                vga.write("\n");
+                vga.setColor(.white, .black);
+            }
             return ip;
         }
 
         pos += rdlength;
     }
 
-    vga.setColor(.light_red, .black);
-    vga.write("[DNS] No A records found\n");
-    vga.setColor(.white, .black);
+    if (trace) {
+        vga.setColor(.light_red, .black);
+        vga.write("[DNS] No A records found\n");
+        vga.setColor(.white, .black);
+    }
     return null;
 }
 

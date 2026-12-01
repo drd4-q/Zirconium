@@ -1,10 +1,6 @@
 const std = @import("std");
 const root = @import("root");
 const vga = root.vga;
-const timer = @import("../drivers/timer.zig");
-const pmm = root.pmm;
-const vfs = @import("../fs/vfs.zig");
-const scheduler = root.scheduler;
 const kb = @import("../drivers/keyboard.zig");
 const serial = @import("serial.zig");
 
@@ -20,6 +16,7 @@ pub const TTY = struct {
     name: [8]u8,
     name_len: usize,
     cols: usize = 80,
+    view_cols: usize = 80,
     rows: usize = 25,
     cursor_row: usize = 0,
     cursor_col: usize = 0,
@@ -75,7 +72,7 @@ pub const TTY = struct {
     }
 
     fn makeEntry(ch: u8, fg_col: vga.Color, bg_col: vga.Color) u16 {
-        return @as(u16, ch) | (@as(u16, @intFromEnum(fg_col)) << 8) | (@as(u16, @intFromEnum(bg_col)) << 12);
+        return @as(u16, ch) | (@as(u16, @backingInt(fg_col)) << 8) | (@as(u16, @backingInt(bg_col)) << 12);
     }
 
     pub fn clear(self: *TTY) void {
@@ -201,9 +198,9 @@ pub const TTY = struct {
         self.write("  / /_ | | | | (_| (_) | | | | |_| | |_| | | | | | | \n");
         self.write(" /____||_|_|  \\___\\___/|_| |_|\\__,_|\\__,_|_| |_| |_| \n");
         self.setColor(.light_gray, .black);
-        self.write("  Zirconium Kernel v0.4.0 — Terminal (");
+        self.write("  Zirconium " ++ @import("config").kernel_version ++ " / ");
         self.write(self.name[0..self.name_len]);
-        self.write(")\n");
+        self.write("\n");
         self.setColor(.white, .black);
     }
 
@@ -240,6 +237,16 @@ pub const TTY = struct {
             self.cmd_len = 0;
             self.cursor_pos = 0;
             self.printPrompt();
+            return true;
+        }
+
+        if ((k == '\t' or k == kb.KEY_TAB) and self.cursor_pos == self.cmd_len) {
+            const gfx = @import("gfx/mod.zig");
+            const previous = gfx.terminal;
+            gfx.terminal = self;
+            defer gfx.terminal = previous;
+            self.cmd_len = @import("../shell.zig").tabComplete(&self.cmd_buf, self.cmd_len);
+            self.cursor_pos = self.cmd_len;
             return true;
         }
 
@@ -340,287 +347,11 @@ pub const TTY = struct {
     }
 
     pub fn executeCommand(self: *TTY, cmd: []const u8) void {
-        if (cmd.len == 0) return;
-
-        var cmd_end: usize = cmd.len;
-        var args_start: usize = cmd.len;
-        for (cmd, 0..) |ch, i| {
-            if (ch == ' ') {
-                cmd_end = i;
-                args_start = i + 1;
-                break;
-            }
-        }
-        const cmd_name = cmd[0..cmd_end];
-        const args = if (args_start < cmd.len) cmd[args_start..] else "";
-
-        if (std.mem.eql(u8, cmd_name, "help")) {
-            self.setColor(.light_cyan, .black);
-            self.write("=== Zirconium TTY Commands ===\n");
-            self.setColor(.white, .black);
-            self.write("  help, clear, tty, ls, cat, touch, mkdir, rm, pwd, cd\n");
-            self.write("  mem, ps, sysinfo, info, smp, cpuinfo, net, ip, ping\n");
-            self.write("  calc, fib, date, time, uname, echo, history\n");
-            self.write("  exec <path>, user\n");
-        } else if (std.mem.eql(u8, cmd_name, "clear") or std.mem.eql(u8, cmd_name, "cls")) {
-            self.clear();
-        } else if (std.mem.eql(u8, cmd_name, "tty")) {
-            self.setColor(.light_green, .black);
-            self.write("Current device: /dev/");
-            self.write(self.name[0..self.name_len]);
-            self.write("\n");
-            self.setColor(.white, .black);
-        } else if (std.mem.eql(u8, cmd_name, "pwd")) {
-            self.write(vfs.getCwd());
-            self.write("\n");
-        } else if (std.mem.eql(u8, cmd_name, "cd")) {
-            if (args.len == 0) {
-                vfs.setCwd("/");
-            } else {
-                vfs.setCwd(args);
-            }
-            self.write(vfs.getCwd());
-            self.write("\n");
-        } else if (std.mem.eql(u8, cmd_name, "ls")) {
-            const path = if (args.len > 0) args else vfs.getCwd();
-            var entries: [32]vfs.DirEntry = undefined;
-            const count = vfs.readdir(path, &entries);
-            if (count == 0) {
-                self.write("  (empty directory or not found)\n");
-            } else {
-                var idx: usize = 0;
-                while (idx < count) : (idx += 1) {
-                    const name = entries[idx].name[0..entries[idx].name_len];
-                    if (entries[idx].file_type == .directory) {
-                        self.setColor(.light_blue, .black);
-                        self.write("  [DIR]  ");
-                        self.write(name);
-                        self.write("/\n");
-                    } else {
-                        self.setColor(.white, .black);
-                        self.write("  [FILE] ");
-                        self.write(name);
-                        self.write(" (");
-                        self.writeDec(entries[idx].size);
-                        self.write(" bytes)\n");
-                    }
-                }
-            }
-            self.setColor(.white, .black);
-        } else if (std.mem.eql(u8, cmd_name, "cat")) {
-            if (args.len == 0) {
-                self.setColor(.light_red, .black);
-                self.write("Usage: cat <file>\n");
-            } else if (vfs.open(args, .{ .read = true })) |handle| {
-                defer vfs.close(handle);
-                var fbuf: [512]u8 = undefined;
-                var total: usize = 0;
-                var last: u8 = 0;
-                while (true) {
-                    const n = vfs.read(handle, &fbuf);
-                    if (n == 0) break;
-                    self.write(fbuf[0..n]);
-                    // Track the last byte seen, not the total count: fbuf is
-                    // only 512 bytes, so fbuf[total-1] reads out of bounds for
-                    // any file larger than one buffer.
-                    last = fbuf[n - 1];
-                    total += n;
-                }
-                if (total > 0 and last != '\n') self.write("\n");
-            } else {
-                self.setColor(.light_red, .black);
-                self.write("Error: file not found: ");
-                self.write(args);
-                self.write("\n");
-            }
-            self.setColor(.white, .black);
-        } else if (std.mem.eql(u8, cmd_name, "touch")) {
-            if (args.len == 0) {
-                self.setColor(.light_red, .black);
-                self.write("Usage: touch <file>\n");
-            } else if (vfs.open(args, .{ .write = true, .create = true })) |handle| {
-                vfs.close(handle);
-                self.setColor(.light_green, .black);
-                self.write("File created successfully.\n");
-            } else {
-                self.setColor(.light_red, .black);
-                self.write("Error: cannot create file\n");
-            }
-            self.setColor(.white, .black);
-        } else if (std.mem.eql(u8, cmd_name, "mkdir")) {
-            if (args.len == 0) {
-                self.setColor(.light_red, .black);
-                self.write("Usage: mkdir <dir>\n");
-            } else if (vfs.mkdir(args)) {
-                self.setColor(.light_green, .black);
-                self.write("Directory created.\n");
-            } else {
-                self.setColor(.light_red, .black);
-                self.write("Error: cannot create directory\n");
-            }
-            self.setColor(.white, .black);
-        } else if (std.mem.eql(u8, cmd_name, "rm")) {
-            if (args.len == 0) {
-                self.setColor(.light_red, .black);
-                self.write("Usage: rm <file>\n");
-            } else if (vfs.unlink(args)) {
-                self.setColor(.light_green, .black);
-                self.write("File deleted.\n");
-            } else {
-                self.setColor(.light_red, .black);
-                self.write("Error: cannot delete file\n");
-            }
-            self.setColor(.white, .black);
-        } else if (std.mem.eql(u8, cmd_name, "mem")) {
-            self.setColor(.light_cyan, .black);
-            self.write("=== Memory Statistics ===\n");
-            self.setColor(.white, .black);
-            self.write("  Total Physical Memory: 128 MB\n");
-            self.write("  Total Pages:           ");
-            self.writeDec(pmm.total_pages);
-            self.write("\n  Free Pages:            ");
-            self.setColor(.light_green, .black);
-            self.writeDec(pmm.free_pages);
-            self.setColor(.white, .black);
-            self.write(" (");
-            self.writeDec(pmm.free_pages * 4);
-            self.write(" KB free)\n");
-        } else if (std.mem.eql(u8, cmd_name, "ps")) {
-            self.setColor(.light_cyan, .black);
-            self.write("PID  NAME       STATE    PERSONALITY\n");
-            self.setColor(.white, .black);
-            self.write(" 0   idle       running  native (kernel)\n");
-            self.write(" 1   shell      running  native (kernel)\n");
-            self.write(" 2   gui/tty    running  native (kernel)\n");
-        } else if (std.mem.eql(u8, cmd_name, "uname") or std.mem.eql(u8, cmd_name, "uname -a")) {
-            self.setColor(.light_green, .black);
-            self.write("Linux zirconium 6.0.0-zirconium #1 SMP x86_64\n");
-            self.setColor(.white, .black);
-        } else if (std.mem.eql(u8, cmd_name, "sysinfo") or std.mem.eql(u8, cmd_name, "info")) {
-            self.setColor(.light_cyan, .black);
-            self.write("=== Zirconium System Information ===\n");
-            self.setColor(.white, .black);
-            self.write("  Architecture: x86_64 Long Mode (64-bit)\n");
-            self.write("  CPUs:         4 Cores SMP (ACPI MADT)\n");
-            self.write("  Timer:        100 Hz PIT (IRQ0)\n");
-            self.write("  NIC:          Intel e1000 Gigabit\n");
-        } else if (std.mem.eql(u8, cmd_name, "net") or std.mem.eql(u8, cmd_name, "ip")) {
-            self.setColor(.light_cyan, .black);
-            self.write("=== Network Interface ===\n");
-            self.setColor(.white, .black);
-            self.write("  IPv4 Address: 10.0.2.15 / 24\n");
-            self.write("  Gateway:      10.0.2.2\n");
-            self.write("  DNS Server:   10.0.2.3\n");
-            self.write("  Status:       Link Up (e1000)\n");
-        } else if (std.mem.eql(u8, cmd_name, "dillo")) {
-            self.setColor(.light_cyan, .black);
-            const dillo_prog = @import("../programs/dillo.zig");
-            const dillo = dillo_prog.getDillo();
-            if (args.len > 0) {
-                dillo.loadUrl(args);
-            } else {
-                dillo.loadUrl("about:dillo");
-            }
-            var lidx: usize = 0;
-            while (lidx < dillo.doc.line_count) : (lidx += 1) {
-                self.write("  ");
-                self.write(dillo.doc.lines[lidx][0..dillo.doc.line_lens[lidx]]);
-                self.write("\n");
-            }
-            self.setColor(.white, .black);
-        } else if (std.mem.eql(u8, cmd_name, "usb") or std.mem.eql(u8, cmd_name, "lsusb")) {
-            self.setColor(.light_cyan, .black);
-            const usb_drv = @import("../drivers/usb.zig");
-            const Helper = struct {
-                var current_tty: *TTY = undefined;
-                fn write(s: []const u8) void {
-                    current_tty.write(s);
-                }
-                fn writeDec(v: u64) void {
-                    current_tty.writeDec(v);
-                }
-                fn writeHex(v: u64) void {
-                    current_tty.writeHex(v);
-                }
-            };
-            Helper.current_tty = self;
-            usb_drv.printUsbStatus(Helper.write, Helper.writeDec, Helper.writeHex);
-            self.setColor(.white, .black);
-        } else if (std.mem.eql(u8, cmd_name, "mount")) {
-            vfs.printMounts();
-        } else if (std.mem.eql(u8, cmd_name, "history")) {
-            self.setColor(.light_cyan, .black);
-            self.write("=== Command History ===\n");
-            self.setColor(.white, .black);
-            var h: usize = 0;
-            while (h < self.hist_count) : (h += 1) {
-                self.write("  ");
-                self.writeDec(h + 1);
-                self.write(": ");
-                self.write(self.history[h][0..self.hist_lens[h]]);
-                self.write("\n");
-            }
-        } else if (std.mem.eql(u8, cmd_name, "echo")) {
-            self.write(args);
-            self.write("\n");
-        } else if (std.mem.eql(u8, cmd_name, "fib")) {
-            self.write("Fibonacci sequence:\n");
-            self.write("  F(1)=1, F(2)=1, F(5)=5, F(10)=55, F(20)=6765, F(30)=832040\n");
-        } else if (std.mem.eql(u8, cmd_name, "user")) {
-            const user_test_bin = @import("user_test_bin");
-            self.write("Spawning Ring 3 user ELF test task...\n");
-            if (scheduler.spawnProgramImage(&user_test_bin.data, "user_test")) |task_id| {
-                scheduler.runTask(task_id);
-                self.setColor(.light_green, .black);
-                self.write("[USER] Task finished successfully (Ring 3 INT 0x80 OK).\n");
-            } else |err| {
-                self.setColor(.light_red, .black);
-                self.write("Failed to spawn user task: ");
-                self.write(@errorName(err));
-                self.write("\n");
-            }
-            self.setColor(.white, .black);
-        } else if (std.mem.eql(u8, cmd_name, "exec")) {
-            if (args.len == 0) {
-                self.setColor(.light_red, .black);
-                self.write("Usage: exec <path> [args...]\n");
-            } else {
-                self.write("Spawning program: ");
-                self.write(args);
-                self.write("...\n");
-                if (scheduler.spawnProgram(args, cmd)) |task_id| {
-                    scheduler.runTask(task_id);
-                    self.setColor(.light_green, .black);
-                    self.write("Process finished with status 0.\n");
-                } else |err| {
-                    self.setColor(.light_red, .black);
-                    self.write("Exec failed: ");
-                    self.write(@errorName(err));
-                    self.write("\n");
-                }
-            }
-            self.setColor(.white, .black);
-        } else {
-            // Direct disk executable check
-            if (vfs.stat(cmd_name) != null) {
-                if (scheduler.spawnProgram(cmd_name, cmd)) |task_id| {
-                    scheduler.runTask(task_id);
-                    self.setColor(.light_green, .black);
-                    self.write("Execution finished OK.\n");
-                } else |err| {
-                    self.setColor(.light_red, .black);
-                    self.write("Error: ");
-                    self.write(@errorName(err));
-                    self.write("\n");
-                }
-            } else {
-                self.setColor(.light_red, .black);
-                self.write("Unknown command '");
-                self.write(cmd_name);
-                self.write("'. Type 'help' for commands.\n");
-            }
-            self.setColor(.white, .black);
-        }
+        const gfx = @import("gfx/mod.zig");
+        const previous = gfx.terminal;
+        gfx.terminal = self;
+        defer gfx.terminal = previous;
+        @import("../shell.zig").execute(cmd);
     }
 };
 

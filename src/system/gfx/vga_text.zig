@@ -82,6 +82,11 @@ fn vtblGridRows(ctx: *anyopaque) u32 {
 
 fn vtblPutCell(ctx: *anyopaque, col: u32, row: u32, ch: u8, fg: u8, bg: u8) void {
     _ = ctx;
+    if (ch == palette.rgb_cell) {
+        // The VGA font contains the CP437 full block at 0xDB.
+        putCellRaw(col, row, 0xDB, palette.nearest(palette.rgb332(fg, bg)), 0);
+        return;
+    }
     putCellRaw(col, row, ch, fg, bg);
 }
 

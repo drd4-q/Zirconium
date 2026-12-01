@@ -212,8 +212,27 @@ fn stagePci() void {
     // the next best thing.
     @import("../drivers/video/pcidisplay.zig").init();
     const fb = @import("../system/framebuffer.zig");
+    const pci = @import("../drivers/pci.zig");
+    const gpu = @import("../drivers/video/virtio_gpu.zig");
+    if (pci.findDevice(gpu.vendor_id, gpu.device_id)) |dev| {
+        if (gpu.init(dev)) |output| {
+            fb.initVirtioScanout(output);
+            vga.gfx_mod.useFramebuffer();
+            @import("../drivers/drm/mod.zig").initVirtio(output.address, output.width, output.height);
+            serial.serialWrite("[VIRTIO-GPU] 2D scanout ");
+            serial.serialWriteDec(output.id);
+            serial.serialWrite(" ready: ");
+            serial.serialWriteDec(output.width);
+            serial.serialWrite("x");
+            serial.serialWriteDec(output.height);
+            serial.serialWrite("\n");
+            return;
+        }
+        serial.serialWrite("[VIRTIO-GPU] initialization failed; keeping the fallback display\n");
+    }
     if (!fb.active) {
         if (@import("../drivers/video/pcidisplay.zig").bindFramebuffer()) {
+            @import("../drivers/drm/mod.zig").init(@intCast(fb.fb_addr), fb.fb_width, fb.fb_height, fb.fb_pitch, @intCast(fb.fb_bpp));
             serial.serialWrite("[BOOT] Console on the PCI display adapter\n");
         }
     }
