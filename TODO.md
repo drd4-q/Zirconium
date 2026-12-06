@@ -74,6 +74,7 @@
 - [x] VFS path resolution (relative paths, CWD, makeRelPath)
 - [x] cd/ls fix for /etc, /dev, /tmp
 - [x] Format an explicitly selected FAT16 device or partition with `mkfs`. Check overlapping mounts and report I/O errors to the caller.
+- [x] Write and rescan a single-ESP GPT with `mkgpt <disk>`. Validate both copies with `sgdisk -v`.
 - [x] Flush write caches through AHCI, transitional virtio-blk and USB mass storage. Test image selection and injected I/O errors in QEMU.
 - [x] `cp` file copy and `hexdump` viewer; `df` disk usage via FAT free-cluster scan
 - [ ] FAT16 long file names (LFN)

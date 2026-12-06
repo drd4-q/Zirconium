@@ -2,6 +2,8 @@ const std = @import("std");
 const root = @import("root");
 const port = root.serial;
 const blockdev = @import("blockdev.zig");
+const tsc = @import("../arch/tsc.zig");
+const timer = @import("../drivers/timer.zig");
 
 pub const MAX_PARTITIONS: usize = 8;
 
@@ -101,10 +103,12 @@ fn registerPartition(parent: *blockdev.BlockDevice, start_lba: u64, count: u64, 
 
     @memset(p.block_dev.name[0..], 0);
     const parent_name_len = std.mem.indexOfScalar(u8, &parent.name, 0) orelse parent.name.len;
-    const p_len = @min(parent_name_len, 28);
+    var suffix_buf: [3]u8 = undefined;
+    const suffix = std.fmt.bufPrint(&suffix_buf, "{d}", .{part_num + 1}) catch unreachable;
+    const p_len = @min(parent_name_len, p.block_dev.name.len - 4);
     @memcpy(p.block_dev.name[0..p_len], parent.name[0..p_len]);
     p.block_dev.name[p_len] = 'p';
-    const suffix = std.fmt.bufPrint(p.block_dev.name[p_len + 1 ..], "{d}", .{part_num + 1}) catch unreachable;
+    @memcpy(p.block_dev.name[p_len + 1 ..][0..suffix.len], suffix);
     p.block_dev.sector_size = parent.sector_size;
     p.block_dev.read_only = parent.read_only;
     p.block_dev.retained = false;
@@ -238,4 +242,131 @@ fn scanGpt(dev: *blockdev.BlockDevice) void {
         }
         cur_sector += 1;
     }
+}
+
+const gpt_entry_count = 128;
+const gpt_entry_size = 128;
+const gpt_table_sectors = gpt_entry_count * gpt_entry_size / blockdev.SECTOR_SIZE;
+const gpt_header_size = 92;
+const esp_start_lba = (1024 * 1024) / blockdev.SECTOR_SIZE;
+const esp_type_guid = [16]u8{
+    0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11,
+    0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b,
+};
+
+const GptCheckError = error{ NotDisk, Mounted, ReadOnly, UnsupportedGeometry, NoPartitionSlot };
+
+pub fn checkWriteEspGpt(dev: *blockdev.BlockDevice) GptCheckError!void {
+    if (getPartitionFromDev(dev) != null) return error.NotDisk;
+    if (overlapsMount(dev)) return error.Mounted;
+    if (dev.read_only) return error.ReadOnly;
+    if (dev.sector_size != blockdev.SECTOR_SIZE or
+        blockdev.totalSectors(dev) < esp_start_lba + gpt_table_sectors + 2)
+        return error.UnsupportedGeometry;
+
+    var occupied: usize = 0;
+    var replaced: usize = 0;
+    for (partitions[0..partition_count]) |*part| {
+        if (part.online and part.parent_dev == dev) {
+            replaced += 1;
+        } else if (part.online or part.block_dev.retained) {
+            occupied += 1;
+        }
+    }
+    if (occupied == partitions.len or blockdev.device_count - replaced == blockdev.devices.len)
+        return error.NoPartitionSlot;
+}
+
+fn newGuid(random: std.Random) [16]u8 {
+    var guid: [16]u8 = undefined;
+    random.bytes(&guid);
+    // GPT stores Data1, Data2 and Data3 in little endian order.
+    guid[7] = (guid[7] & 0x0f) | 0x40;
+    guid[8] = (guid[8] & 0x3f) | 0x80;
+    return guid;
+}
+
+fn gptHeader(current: u64, other: u64, table: u64, last_usable: u64, guid: [16]u8, table_crc: u32) [blockdev.SECTOR_SIZE]u8 {
+    var header: [blockdev.SECTOR_SIZE]u8 = @splat(0);
+    @memcpy(header[0..8], "EFI PART");
+    std.mem.writeInt(u32, header[8..12], 0x00010000, .little);
+    std.mem.writeInt(u32, header[12..16], gpt_header_size, .little);
+    std.mem.writeInt(u64, header[24..32], current, .little);
+    std.mem.writeInt(u64, header[32..40], other, .little);
+    std.mem.writeInt(u64, header[40..48], 2 + gpt_table_sectors, .little);
+    std.mem.writeInt(u64, header[48..56], last_usable, .little);
+    header[56..72].* = guid;
+    std.mem.writeInt(u64, header[72..80], table, .little);
+    std.mem.writeInt(u32, header[80..84], gpt_entry_count, .little);
+    std.mem.writeInt(u32, header[84..88], gpt_entry_size, .little);
+    std.mem.writeInt(u32, header[88..92], table_crc, .little);
+    std.mem.writeInt(u32, header[16..20], std.hash.Crc32.hash(header[0..gpt_header_size]), .little);
+    return header;
+}
+
+fn writeTable(dev: *blockdev.BlockDevice, start: u64, first: *const [blockdev.SECTOR_SIZE]u8, empty: *const [blockdev.SECTOR_SIZE]u8) bool {
+    if (!blockdev.writeSectors(dev, start, 1, first)) return false;
+    for (1..gpt_table_sectors) |i| {
+        if (!blockdev.writeSectors(dev, start + i, 1, empty)) return false;
+    }
+    return true;
+}
+
+/// Replace the partition map with one ESP. Leave the partition contents alone.
+pub fn writeEspGpt(dev: *blockdev.BlockDevice) (GptCheckError || error{ WriteFailed, FlushFailed, RescanFailed })!*Partition {
+    try checkWriteEspGpt(dev);
+    const last_lba = blockdev.totalSectors(dev) - 1;
+    const backup_table = last_lba - gpt_table_sectors;
+    const last_usable = backup_table - 1;
+
+    // Use wall-clock and command timing to avoid repeated GUIDs across boots
+    // and on two same-sized disks. The GUIDs are identifiers, not secrets.
+    var rtc: u64 = 0;
+    for ([_]u8{ 0, 2, 4, 7, 8, 9 }) |reg| rtc = (rtc << 8) | timer.readRtcRegister(reg);
+    var prng = std.Random.DefaultPrng.init(tsc.read() ^ (rtc << 16) ^ dev.registration ^ last_lba);
+    const random = prng.random();
+    const disk_guid = newGuid(random);
+
+    var entries: [blockdev.SECTOR_SIZE]u8 = @splat(0);
+    entries[0..16].* = esp_type_guid;
+    entries[16..32].* = newGuid(random);
+    std.mem.writeInt(u64, entries[32..40], esp_start_lba, .little);
+    std.mem.writeInt(u64, entries[40..48], last_usable, .little);
+    for ("EFI System Partition", 0..) |ch, i| {
+        std.mem.writeInt(u16, entries[56 + i * 2 ..][0..2], ch, .little);
+    }
+
+    const empty: [blockdev.SECTOR_SIZE]u8 = @splat(0);
+    var crc = std.hash.Crc32.init();
+    crc.update(&entries);
+    for (1..gpt_table_sectors) |_| crc.update(&empty);
+    const table_crc = crc.final();
+    const primary = gptHeader(1, last_lba, 2, last_usable, disk_guid, table_crc);
+    const backup = gptHeader(last_lba, 1, backup_table, last_usable, disk_guid, table_crc);
+
+    var mbr: [blockdev.SECTOR_SIZE]u8 = @splat(0);
+    mbr[447..450].* = .{ 0, 2, 0 };
+    mbr[450] = 0xee;
+    mbr[451..454].* = @splat(0xff);
+    std.mem.writeInt(u32, mbr[454..458], 1, .little);
+    std.mem.writeInt(u32, mbr[458..462], @intCast(@min(last_lba, std.math.maxInt(u32))), .little);
+    mbr[510..512].* = .{ 0x55, 0xaa };
+
+    // Remove stale devices before any write can invalidate their extents.
+    _ = disconnect(dev);
+    if (!writeTable(dev, backup_table, &entries, &empty) or
+        !blockdev.writeSectors(dev, last_lba, 1, &backup)) return error.WriteFailed;
+    if (!blockdev.flush(dev)) return error.FlushFailed;
+    if (!writeTable(dev, 2, &entries, &empty) or
+        !blockdev.writeSectors(dev, 1, 1, &primary) or
+        !blockdev.writeSectors(dev, 0, 1, &mbr)) return error.WriteFailed;
+    if (!blockdev.flush(dev)) return error.FlushFailed;
+
+    scanDevice(dev);
+    for (partitions[0..partition_count]) |*part| {
+        if (part.online and part.parent_dev == dev and part.start_lba == esp_start_lba and
+            part.sector_count == last_usable - esp_start_lba + 1) return part;
+    }
+    _ = disconnect(dev);
+    return error.RescanFailed;
 }

@@ -124,6 +124,7 @@ multi-controller USB, and — when `disk.img` exists — one with
 | `tools/test_hid_report.zig` | Host-side test of the HID report descriptor parser, using QEMU's keyboard/tablet descriptors and a numbered receiver descriptor. |
 | `tools/test_fat32_format.py` | Formats a whole disk and an MBR partition in QEMU, checks directory/LFN operations, then verifies each volume with `fsck.fat -n` and `mcopy`. Run against a production ISO. |
 | `tools/test_fat32_log.py` | Boots a FAT32 image and checks mount, `KERNEL.LOG`, nested dirs, multi-cluster append/copy. |
+| `tools/test_gpt.py` | Replaces a partition table in QEMU, checks live rediscovery and verifies the image with `sgdisk -v`. Run against a production ISO. |
 | `tools/test_disk_safety.py` | Boots `kernel.iso` with temporary disks, checks `lsblk`, confirmation and mount refusal, compares SHA-256 hashes, and injects write/cache-flush errors. The optional `--case timeout` requires QEMU blkdebug with `delay-ns` support. |
 | `tools/create_guest_disk.py` | Builds the sample guest kernels and copies them into `disk.img` under `/vms/`. |
 
@@ -694,7 +695,10 @@ serial log, the way the other drivers in the tree do.
   hotplug. Formatting succeeds after the block device
   flushes. The normal boot scan picks up the new filesystem. FAT32 reads and creates VFAT
   long names up to the VFS path limit (255 UTF-8 bytes including the mount path). Read-only
-  opens accept subdirectories. `vfs.isStaticHandle` prevents `kfree` on the
+  opens accept subdirectories. `mkgpt <disk>` replaces the partition map with one ESP from
+  1 MiB through the last usable LBA. It requires `yes`, rejects mounted filesystems, and
+  refreshes the selected disk in `lsblk` after flushing both GPT copies.
+  `vfs.isStaticHandle` prevents `kfree` on the
   static `open_files` BSS array — don't "fix" handle allocation in a way that bypasses it.
 - **Framebuffer/GUI:** `src/entry.S` requests a linear 1024x768x32 framebuffer (multiboot
   VIDEO flag). **The bootloader is Limine, and it sets the video mode itself** — there is

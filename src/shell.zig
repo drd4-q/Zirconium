@@ -169,6 +169,7 @@ const command_table = [_]CmdEntry{
     .{ .name = "cp", .run = files.cmdCopy },
     .{ .name = "hexdump", .run = files.cmdHexdump },
     .{ .name = "mkfs", .run = runMkfs },
+    .{ .name = "mkgpt", .run = runMkgpt },
     .{ .name = "lsblk", .run = runLsblk },
     .{ .name = "df", .run = runDf },
     .{ .name = "uptime", .run = runUptime },
@@ -521,6 +522,48 @@ fn runMkfs(args: []const u8) void {
     vga.write("mkfs: ");
     vga.write(label);
     vga.write(" format complete\n");
+}
+
+fn runMkgpt(args: []const u8) void {
+    const blockdev = @import("fs/blockdev.zig");
+    const partition = @import("fs/partition.zig");
+    const name = std.mem.trim(u8, args, " \t");
+    if (name.len == 0 or std.mem.indexOfAny(u8, name, " \t") != null)
+        return vga.write("Usage: mkgpt <disk> (see lsblk)\n");
+
+    const dev = blockdev.findByName(name) orelse return vga.write("mkgpt: disk not found\n");
+    partition.checkWriteEspGpt(dev) catch |err| return printMkgptError(err);
+    const registration = dev.registration;
+    const sectors = blockdev.totalSectors(dev);
+
+    vga.write("Replace partition table on ");
+    vga.write(name);
+    vga.write(" (");
+    vga.writeDec(sectors *| dev.sector_size);
+    vga.write(" bytes) with one EFI System Partition. Existing partitions will be lost. Type yes: ");
+    if (!confirmDiskWrite()) return vga.write("mkgpt: cancelled\n");
+
+    const confirmed = blockdev.findByName(name) orelse return vga.write("mkgpt: disk changed\n");
+    if (confirmed.registration != registration or blockdev.totalSectors(confirmed) != sectors)
+        return vga.write("mkgpt: disk changed\n");
+    const esp = partition.writeEspGpt(confirmed) catch |err| return printMkgptError(err);
+    vga.write("mkgpt: EFI System Partition ready: ");
+    vga.write(blockdev.name(&esp.block_dev));
+    vga.write("\n");
+}
+
+fn printMkgptError(err: anyerror) void {
+    vga.write(switch (err) {
+        error.NotDisk => "mkgpt: select a whole disk\n",
+        error.Mounted => "mkgpt: mounted filesystem overlaps the target\n",
+        error.ReadOnly => "mkgpt: disk is read-only\n",
+        error.UnsupportedGeometry => "mkgpt: unsupported disk geometry\n",
+        error.NoPartitionSlot => "mkgpt: no free device slot for the ESP\n",
+        error.WriteFailed => "mkgpt: write failed or timed out\n",
+        error.FlushFailed => "mkgpt: cache flush failed or timed out\n",
+        error.RescanFailed => "mkgpt: GPT written but partition rescan failed\n",
+        else => unreachable,
+    });
 }
 
 fn printMkfsError(err: anyerror, label: []const u8) void {
