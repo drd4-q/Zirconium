@@ -272,7 +272,7 @@ fn sysGetdents64(t: *task.Task, fd: u64, buf_ptr: u64, buf_len: u64) isize {
     if (desc.* != .dir) return -20; // ENOTDIR
     const dir = &desc.dir;
 
-    var entries: [32]vfs.DirEntry = undefined;
+    var entries: [8]vfs.DirEntry = undefined;
     const start_cursor = dir.cursor;
     const count = vfs.readdirFrom(dir.path_buf[0..dir.path_len], start_cursor, &entries);
     if (count == 0) {

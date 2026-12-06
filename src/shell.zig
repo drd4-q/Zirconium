@@ -90,6 +90,7 @@ var history_pos: i32 = -1;
 
 const env = @import("system/env.zig");
 const fat16 = @import("fs/fat16.zig");
+const fat32 = @import("fs/fat32.zig");
 const timer = @import("drivers/timer.zig");
 
 /// A shell command: name plus a uniform handler that receives everything
@@ -485,21 +486,27 @@ fn runLsblk(_: []const u8) void {
 
 fn runMkfs(args: []const u8) void {
     const blockdev = @import("fs/blockdev.zig");
-    const name = std.mem.trim(u8, args, " \t");
-    if (name.len == 0 or std.mem.indexOfAny(u8, name, " \t") != null) {
-        vga.write("Usage: mkfs <device> (see lsblk)\n");
-        return;
-    }
+    var words = std.mem.tokenizeAny(u8, args, " \t");
+    const usage = "Usage: mkfs <device> [fat16|fat32] (see lsblk)\n";
+    const name = words.next() orelse return vga.write(usage);
+    const kind = words.next() orelse "fat16";
+    const use_fat32 = std.ascii.eqlIgnoreCase(kind, "fat32");
+    if ((!use_fat32 and !std.ascii.eqlIgnoreCase(kind, "fat16")) or words.next() != null)
+        return vga.write(usage);
+    if (use_fat32 and !config.features.fat32) return vga.write("mkfs: FAT32 support is disabled\n");
+    const label = if (use_fat32) "FAT32" else "FAT16";
     const dev = blockdev.findByName(name) orelse {
         vga.write("mkfs: device not found\n");
         return;
     };
-    fat16.checkFormat(dev) catch |err| return printMkfsError(err);
+    (if (config.features.fat32 and use_fat32) fat32.checkFormat(dev) else fat16.checkFormat(dev)) catch |err| return printMkfsError(err, label);
     const registration = dev.registration;
     const sectors = blockdev.totalSectors(dev);
     vga.write("Format ");
     vga.write(name);
-    vga.write(" as FAT16 (");
+    vga.write(" as ");
+    vga.write(label);
+    vga.write(" (");
     vga.writeDec(sectors * dev.sector_size);
     vga.write(" bytes). Existing data will be lost. Type yes: ");
     if (!confirmDiskWrite()) {
@@ -510,15 +517,22 @@ fn runMkfs(args: []const u8) void {
     const confirmed = blockdev.findByName(name) orelse return vga.write("mkfs: device changed\n");
     if (confirmed.registration != registration or blockdev.totalSectors(confirmed) != sectors)
         return vga.write("mkfs: device changed\n");
-    fat16.format(confirmed) catch |err| return printMkfsError(err);
-    vga.write("mkfs: FAT16 format complete\n");
+    (if (config.features.fat32 and use_fat32) fat32.format(confirmed) else fat16.format(confirmed)) catch |err| return printMkfsError(err, label);
+    vga.write("mkfs: ");
+    vga.write(label);
+    vga.write(" format complete\n");
 }
 
-fn printMkfsError(err: anyerror) void {
+fn printMkfsError(err: anyerror, label: []const u8) void {
+    if (err == error.UnsupportedGeometry) {
+        vga.write("mkfs: unsupported ");
+        vga.write(label);
+        vga.write(" device geometry\n");
+        return;
+    }
     vga.write(switch (err) {
         error.Mounted => "mkfs: mounted filesystem overlaps the target\n",
         error.ReadOnly => "mkfs: device is read-only\n",
-        error.UnsupportedGeometry => "mkfs: unsupported FAT16 device geometry\n",
         error.WriteFailed => "mkfs: write failed or timed out\n",
         error.FlushFailed => "mkfs: cache flush failed or timed out\n",
         else => unreachable,

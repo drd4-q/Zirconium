@@ -3,23 +3,15 @@ const root = @import("root");
 const serial = root.serial;
 const blockdev = @import("blockdev.zig");
 const vfs = @import("vfs.zig");
-
-// FAT32 driver.  FAT32 is intentionally kept separate from the legacy FAT16
-// driver: the on-disk FAT entry and cluster numbers are 32-bit, and a log or
-// distribution volume must not inherit FAT16's 64 KiB cluster ceiling.
-//
-// The first implementation deliberately uses 8.3 names only.  That is enough
-// for the kernel log (KERNEL.LOG) and matches the existing foreign-binary
-// assumptions; long-name support can be added without changing the VFS.
+const lfn = @import("fat32_name.zig");
+const partition = @import("partition.zig");
 
 const SECTOR_SIZE: usize = 512;
 const DIR_ENTRY_SIZE: usize = 32;
 const MAX_FAT32_FILES: usize = 128;
-const MAX_PATH_LEN: usize = 64;
 const MAX_OPEN_HANDLES: usize = 32;
 const ATTR_VOLUME_ID: u8 = 0x08;
 const ATTR_DIRECTORY: u8 = 0x10;
-const ATTR_LONG_NAME: u8 = 0x0F;
 const FAT32_EOC: u32 = 0x0FFFFFFF;
 const FAT32_MASK: u32 = 0x0FFFFFFF;
 const MAX_U32: u64 = 0xFFFFFFFF;
@@ -28,12 +20,10 @@ const VOLUME_LABEL_LEN: usize = 11;
 const RawEntry = [DIR_ENTRY_SIZE]u8;
 
 const FileInfo = struct {
-    name: [MAX_PATH_LEN]u8 = undefined,
-    name_len: usize = 0,
+    slot: DirSlot = undefined,
     is_dir: bool = false,
     first_cluster: u32 = 0,
     file_size: u32 = 0,
-    parent_cluster: u32 = 0,
     used: bool = false,
     ref_count: u32 = 0,
 };
@@ -45,7 +35,7 @@ const DirSlot = struct {
 
 const ResolvedPath = struct {
     dir_cluster: u32,
-    name_len: usize,
+    name: []const u8,
 };
 
 var fat_dev: ?*blockdev.BlockDevice = null;
@@ -66,16 +56,7 @@ var cluster_count: u32 = 0;
 var next_alloc_hint: u32 = 2;
 var volume_label: [VOLUME_LABEL_LEN]u8 = @splat(' ');
 
-var file_cache: [MAX_FAT32_FILES]FileInfo = @splat(.{
-    .name = @splat(0),
-    .name_len = 0,
-    .is_dir = false,
-    .first_cluster = 0,
-    .file_size = 0,
-    .parent_cluster = 0,
-    .used = false,
-    .ref_count = 0,
-});
+var file_cache: [MAX_FAT32_FILES]FileInfo = @splat(.{});
 var file_count: usize = 0;
 var root_handle: vfs.FileHandle = undefined;
 var open_handles: [MAX_OPEN_HANDLES]vfs.FileHandle = undefined;
@@ -199,7 +180,7 @@ fn allocateCluster() ?u32 {
     const limit = cluster_count + 2;
     while (scanned < cluster_count) : (scanned += 1) {
         if (candidate >= limit) candidate = 2;
-        if ((fatEntry(candidate) orelse 0) == 0) {
+        if ((fatEntry(candidate) orelse return null) == 0) {
             if (!writeFatEntry(candidate, FAT32_EOC)) return null;
             if (!zeroCluster(candidate)) {
                 _ = writeFatEntry(candidate, 0);
@@ -267,7 +248,8 @@ fn buildShortName(entry: *const RawEntry, out: []u8) usize {
     var i: usize = 0;
     while (i < 8 and entry[i] != ' ' and entry[i] != 0) : (i += 1) {
         if (pos < out.len) {
-            out[pos] = entry[i];
+            const ch = if (i == 0 and entry[0] == 0x05) 0xe5 else entry[i];
+            out[pos] = if (entry[12] & 0x08 != 0) lower(ch) else ch;
             pos += 1;
         }
     }
@@ -279,7 +261,7 @@ fn buildShortName(entry: *const RawEntry, out: []u8) usize {
         i = 0;
         while (i < 3 and entry[8 + i] != ' ' and entry[8 + i] != 0) : (i += 1) {
             if (pos < out.len) {
-                out[pos] = entry[8 + i];
+                out[pos] = if (entry[12] & 0x10 != 0) lower(entry[8 + i]) else entry[8 + i];
                 pos += 1;
             }
         }
@@ -328,94 +310,214 @@ fn toShortName(name: []const u8, short_name: *[8]u8, short_ext: *[3]u8) bool {
     return true;
 }
 
-fn findInDir(dir_cluster: u32, name: []const u8) ?RawEntry {
-    var current = dir_cluster;
-    var guard: u32 = 0;
-    while (current >= 2 and current < 0x0FFFFFF8 and guard < cluster_count + 2) : (guard += 1) {
-        const base = clusterToSector(current);
-        var sector_in_cluster: u32 = 0;
-        while (sector_in_cluster < sectors_per_cluster) : (sector_in_cluster += 1) {
-            var buf: [SECTOR_SIZE]u8 = undefined;
-            if (!readSector(base + sector_in_cluster, &buf)) return null;
-            var off: usize = 0;
-            while (off < SECTOR_SIZE) : (off += DIR_ENTRY_SIZE) {
-                const entry: RawEntry = buf[off..][0..DIR_ENTRY_SIZE].*;
-                if (entry[0] == 0) return null;
-                if (entry[0] == 0xE5) continue;
-                if (entryAttr(&entry) & (ATTR_VOLUME_ID | ATTR_LONG_NAME) != 0) continue;
-                var full: [13]u8 = undefined;
-                const full_len = buildShortName(&entry, &full);
-                if (namesEqual(name, full[0..full_len])) return entry;
-            }
-        }
-        current = nextCluster(current) orelse return null;
-    }
-    return null;
-}
+const max_directory_entries = 65536;
 
-fn findEntryLocation(dir_cluster: u32, name: []const u8) ?DirSlot {
-    var current = dir_cluster;
-    var guard: u32 = 0;
-    while (current >= 2 and current < 0x0FFFFFF8 and guard < cluster_count + 2) : (guard += 1) {
-        const base = clusterToSector(current);
-        var sector_in_cluster: u32 = 0;
-        while (sector_in_cluster < sectors_per_cluster) : (sector_in_cluster += 1) {
-            var buf: [SECTOR_SIZE]u8 = undefined;
-            if (!readSector(base + sector_in_cluster, &buf)) return null;
-            var off: usize = 0;
-            while (off < SECTOR_SIZE) : (off += DIR_ENTRY_SIZE) {
-                const entry: RawEntry = buf[off..][0..DIR_ENTRY_SIZE].*;
-                if (entry[0] == 0) return null;
-                if (entry[0] == 0xE5) continue;
-                if (entryAttr(&entry) & (ATTR_VOLUME_ID | ATTR_LONG_NAME) != 0) continue;
-                var full: [13]u8 = undefined;
-                const full_len = buildShortName(&entry, &full);
-                if (namesEqual(name, full[0..full_len])) return .{ .sector = base + sector_in_cluster, .offset = off };
-            }
-        }
-        current = nextCluster(current) orelse return null;
-    }
-    return null;
-}
+const DirCursor = struct {
+    cluster: u32,
+    index: usize = 0,
+    sector_in_cluster: u32 = 0,
+    offset: usize = 0,
+    buf: [SECTOR_SIZE]u8 = undefined,
 
-fn findFreeDirSlot(dir_cluster: u32) ?DirSlot {
-    var current = dir_cluster;
-    var last = dir_cluster;
-    var guard: u32 = 0;
-    while (current >= 2 and current < 0x0FFFFFF8 and guard < cluster_count + 2) : (guard += 1) {
-        const base = clusterToSector(current);
-        var sector_in_cluster: u32 = 0;
-        while (sector_in_cluster < sectors_per_cluster) : (sector_in_cluster += 1) {
-            var buf: [SECTOR_SIZE]u8 = undefined;
-            if (!readSector(base + sector_in_cluster, &buf)) return null;
-            var off: usize = 0;
-            while (off < SECTOR_SIZE) : (off += DIR_ENTRY_SIZE) {
-                if (buf[off] == 0 or buf[off] == 0xE5) return .{ .sector = base + sector_in_cluster, .offset = off };
-            }
-        }
-        last = current;
-        current = nextCluster(current) orelse {
-            const fresh = allocateCluster() orelse return null;
-            if (!writeFatEntry(last, fresh)) {
-                _ = writeFatEntry(fresh, 0);
-                return null;
-            }
-            var zero: [SECTOR_SIZE]u8 = @splat(0);
-            var s: u32 = 0;
-            while (s < sectors_per_cluster) : (s += 1) {
-                if (!writeSector(clusterToSector(fresh) + s, &zero)) {
-                    _ = writeFatEntry(fresh, 0);
-                    return null;
+    fn next(self: *DirCursor, grow: bool) error{Io}!?struct { slot: DirSlot, raw: RawEntry } {
+        if (self.index == max_directory_entries) return null;
+        if (self.offset == SECTOR_SIZE) {
+            self.offset = 0;
+            self.sector_in_cluster += 1;
+            if (self.sector_in_cluster == sectors_per_cluster) {
+                self.sector_in_cluster = 0;
+                const link = fatEntry(self.cluster) orelse return error.Io;
+                if (link >= 0x0ffffff8) {
+                    if (!grow) return null;
+                    const fresh = allocateCluster() orelse return error.Io;
+                    if (!writeFatEntry(self.cluster, fresh)) {
+                        _ = writeFatEntry(fresh, 0);
+                        return error.Io;
+                    }
+                    self.cluster = fresh;
+                } else {
+                    self.cluster = link;
                 }
             }
-            return .{ .sector = clusterToSector(fresh), .offset = 0 };
+        }
+        if (self.cluster < 2 or self.cluster >= cluster_count + 2) return error.Io;
+        const sector = clusterToSector(self.cluster) + self.sector_in_cluster;
+        if (self.offset == 0 and !readSector(sector, &self.buf)) return error.Io;
+        const offset = self.offset;
+        self.offset += DIR_ENTRY_SIZE;
+        self.index += 1;
+        return .{
+            .slot = .{ .sector = sector, .offset = offset },
+            .raw = self.buf[offset..][0..DIR_ENTRY_SIZE].*,
         };
     }
+};
+
+const LocatedEntry = struct {
+    raw: RawEntry,
+    slot: DirSlot,
+    long_slots: [lfn.max_entries]DirSlot = undefined,
+    long_count: usize = 0,
+};
+
+const DirReader = struct {
+    cursor: DirCursor,
+
+    fn next(self: *DirReader, name: []u8, name_len: *usize) error{Io}!?LocatedEntry {
+        var chain: lfn.Chain = .{};
+        var slots: [lfn.max_entries]DirSlot = undefined;
+        while (try self.cursor.next(false)) |item| {
+            const raw = item.raw;
+            if (raw[0] == 0) return null;
+            if (raw[0] == 0xe5) {
+                chain = .{};
+                continue;
+            }
+            if (entryAttr(&raw) == lfn.attribute) {
+                if (chain.push(&raw)) slots[chain.remaining] = item.slot;
+                continue;
+            }
+            if (entryAttr(&raw) & ATTR_VOLUME_ID != 0) {
+                chain = .{};
+                continue;
+            }
+            const long_name = chain.name(raw[0..11], name) catch {
+                // An external name can exceed the VFS UTF-8 limit. Retain
+                // its slot locations so unlink by alias still removes it.
+                name_len.* = buildShortName(&raw, name);
+                return .{ .raw = raw, .slot = item.slot, .long_slots = slots, .long_count = chain.count };
+            };
+            name_len.* = if (long_name) |display| display.len else buildShortName(&raw, name);
+            return .{
+                .raw = raw,
+                .slot = item.slot,
+                .long_slots = slots,
+                .long_count = if (long_name != null) chain.count else 0,
+            };
+        }
+        return null;
+    }
+};
+
+fn lookup(dir_cluster: u32, name: []const u8) error{Io}!?LocatedEntry {
+    var reader: DirReader = .{ .cursor = .{ .cluster = dir_cluster } };
+    var display: [vfs.MAX_NAME_BYTES]u8 = undefined;
+    var len: usize = 0;
+    while (try reader.next(&display, &len)) |entry| {
+        if (namesEqual(name, display[0..len])) return entry;
+        var short: [13]u8 = undefined;
+        const short_len = buildShortName(&entry.raw, &short);
+        if (namesEqual(name, short[0..short_len])) return entry;
+    }
+    return null;
+}
+
+fn findInDir(dir_cluster: u32, name: []const u8) ?RawEntry {
+    const entry = (lookup(dir_cluster, name) catch return null) orelse return null;
+    return entry.raw;
+}
+
+fn findFreeDirSlots(dir_cluster: u32, slots: []DirSlot) bool {
+    var cursor: DirCursor = .{ .cluster = dir_cluster };
+    var count: usize = 0;
+    var past_end = false;
+    while ((cursor.next(true) catch return false)) |item| {
+        if (item.raw[0] == 0) past_end = true;
+        if (past_end or item.raw[0] == 0xe5) {
+            slots[count] = item.slot;
+            count += 1;
+        } else {
+            count = 0;
+        }
+        if (count == slots.len) {
+            // Keep an end marker if the new entry consumes the original one.
+            if (past_end) {
+                if (cursor.next(false) catch return false) |following| {
+                    if (following.raw[0] != 0 and !writeRawEntry(following.slot, &@as(RawEntry, @splat(0)))) return false;
+                }
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+fn writeRawEntry(slot: DirSlot, entry: *const RawEntry) bool {
+    var buf: [SECTOR_SIZE]u8 = undefined;
+    if (!readSector(slot.sector, &buf)) return false;
+    buf[slot.offset..][0..DIR_ENTRY_SIZE].* = entry.*;
+    return writeSector(slot.sector, &buf);
+}
+
+fn deleteSlot(slot: DirSlot) bool {
+    var buf: [SECTOR_SIZE]u8 = undefined;
+    if (!readSector(slot.sector, &buf)) return false;
+    buf[slot.offset] = 0xe5;
+    return writeSector(slot.sector, &buf);
+}
+
+fn aliasPart(name: []const u8, out: []u8) usize {
+    var len: usize = 0;
+    for (name) |byte| {
+        if (len == out.len) break;
+        if (byte == ' ' or byte == '.') continue;
+        out[len] = if (validShortChar(byte)) std.ascii.toUpper(byte) else '_';
+        len += 1;
+    }
+    return len;
+}
+
+fn makeAlias(dir_cluster: u32, name: []const u8) ?[11]u8 {
+    const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse name.len;
+    var base: [8]u8 = undefined;
+    const base_len = aliasPart(name[0..dot], &base);
+    if (base_len == 0) base[0] = '_';
+    var sequence: usize = 1;
+    while (sequence <= 999999) : (sequence += 1) {
+        var short: RawEntry = @splat(' ');
+        const tail = std.fmt.bufPrint(short[0..8], "~{d}", .{sequence}) catch unreachable;
+        const prefix = @min(8 - tail.len, @max(base_len, 1));
+        std.mem.copyBackwards(u8, short[prefix..][0..tail.len], tail);
+        @memcpy(short[0..prefix], base[0..prefix]);
+        if (dot < name.len) _ = aliasPart(name[dot + 1 ..], short[8..11]);
+        var display: [13]u8 = undefined;
+        const len = buildShortName(&short, &display);
+        if ((lookup(dir_cluster, display[0..len]) catch return null) == null) return short[0..11].*;
+    }
+    return null;
+}
+
+fn createDirEntry(dir_cluster: u32, name: []const u8, attributes: u8, first_cluster: u32) ?LocatedEntry {
+    var units_buf: [lfn.max_units]u16 = undefined;
+    const units = lfn.encode(name, &units_buf) orelse return null;
+    var raw: RawEntry = @splat(0);
+    const valid_short = toShortName(name, raw[0..8], raw[8..11]);
+    var display: [13]u8 = undefined;
+    const short_len = if (valid_short) buildShortName(&raw, &display) else 0;
+    const long_count = if (std.mem.eql(u8, name, display[0..short_len])) 0 else lfn.entryCount(units);
+    if (!valid_short) raw[0..11].* = makeAlias(dir_cluster, name) orelse return null;
+    raw[11] = attributes;
+    writeU16(&raw, 20, @intCast(first_cluster >> 16));
+    writeU16(&raw, 26, @truncate(first_cluster));
+
+    var slots: [lfn.max_entries + 1]DirSlot = undefined;
+    if (!findFreeDirSlots(dir_cluster, slots[0 .. long_count + 1])) return null;
+    const sum = lfn.checksum(raw[0..11]);
+    var written: usize = 0;
+    while (written < long_count) : (written += 1) {
+        const entry = lfn.makeEntry(units, long_count - written, written == 0, sum);
+        if (!writeRawEntry(slots[written], &entry)) break;
+    }
+    const short_slot = slots[long_count];
+    if (written == long_count and writeRawEntry(short_slot, &raw)) return .{ .raw = raw, .slot = short_slot };
+
+    for (slots[0..written]) |slot| _ = deleteSlot(slot);
     return null;
 }
 
 fn makeDirEntry(cluster: u32, parent: u32, dotdot: bool) RawEntry {
     var entry: RawEntry = @splat(0);
+    @memset(entry[0..11], ' ');
     if (dotdot) {
         entry[0] = '.';
         entry[1] = '.';
@@ -439,29 +541,13 @@ fn initDirCluster(cluster: u32, parent: u32) bool {
     }
     var first: [SECTOR_SIZE]u8 = @splat(0);
     const dot = makeDirEntry(cluster, parent, false);
-    const dotdot = makeDirEntry(cluster, parent, true);
+    const dotdot = makeDirEntry(cluster, if (parent == root_cluster) 0 else parent, true);
     @memcpy(first[0..32], &dot);
     @memcpy(first[32..64], &dotdot);
     return writeSector(clusterToSector(cluster), &first);
 }
 
-fn writeDirEntry(slot: DirSlot, name: []const u8, attributes: u8, first_cluster: u32, file_size: u32) bool {
-    var short_name: [8]u8 = undefined;
-    var short_ext: [3]u8 = undefined;
-    if (!toShortName(name, &short_name, &short_ext)) return false;
-    var buf: [SECTOR_SIZE]u8 = undefined;
-    if (!readSector(slot.sector, &buf)) return false;
-    @memset(buf[slot.offset..][0..DIR_ENTRY_SIZE], 0);
-    @memcpy(buf[slot.offset..][0..8], &short_name);
-    @memcpy(buf[slot.offset + 8 ..][0..3], &short_ext);
-    buf[slot.offset + 11] = attributes;
-    writeU16(buf[slot.offset..], 20, @intCast((first_cluster >> 16) & 0xFFFF));
-    writeU16(buf[slot.offset..], 26, @intCast(first_cluster & 0xFFFF));
-    writeU32(buf[slot.offset..], 28, file_size);
-    return writeSector(slot.sector, &buf);
-}
-
-fn resolvePath(path: []const u8, out_name: []u8) ?ResolvedPath {
+fn resolvePath(path: []const u8) ?ResolvedPath {
     if (path.len < 1 or path[0] != '/') return null;
     var dir_cluster = root_cluster;
     var start: usize = 1;
@@ -473,11 +559,8 @@ fn resolvePath(path: []const u8, out_name: []u8) ?ResolvedPath {
             continue;
         }
         const component = path[start..end];
-        if (component.len > MAX_PATH_LEN) return null;
-        if (end == path.len) {
-            @memcpy(out_name[0..component.len], component);
-            return .{ .dir_cluster = dir_cluster, .name_len = component.len };
-        }
+        if (component.len > vfs.MAX_NAME_BYTES) return null;
+        if (end == path.len) return .{ .dir_cluster = dir_cluster, .name = component };
         const entry = findInDir(dir_cluster, component) orelse return null;
         if (entryAttr(&entry) & ATTR_DIRECTORY == 0) return null;
         const child = entryFirst(&entry);
@@ -489,7 +572,7 @@ fn resolvePath(path: []const u8, out_name: []u8) ?ResolvedPath {
 }
 
 fn updateFileEntry(fi: *const FileInfo) bool {
-    const slot = findEntryLocation(fi.parent_cluster, fi.name[0..fi.name_len]) orelse return false;
+    const slot = fi.slot;
     var buf: [SECTOR_SIZE]u8 = undefined;
     if (!readSector(slot.sector, &buf)) return false;
     writeU16(buf[slot.offset..], 20, @intCast((fi.first_cluster >> 16) & 0xFFFF));
@@ -498,42 +581,28 @@ fn updateFileEntry(fi: *const FileInfo) bool {
     return writeSector(slot.sector, &buf);
 }
 
-fn cacheName(entry: *const RawEntry, out: []u8) usize {
-    return buildShortName(entry, out);
-}
-
 fn fat32Open(fs: *vfs.FileSystem, path: []const u8, flags: vfs.OpenFlags) ?*vfs.FileHandle {
     if (path.len == 0 or (path.len == 1 and path[0] == '/')) {
-        if (flags.create or flags.write) return null;
-        root_handle = .{ .fs = fs, .inode = 0, .offset = 0, .flags = flags, .data = null };
+        if (flags.create or flags.write or flags.truncate or flags.append) return null;
+        root_handle = .{ .fs = fs, .inode = file_cache.len, .offset = 0, .flags = flags, .data = null };
         return &root_handle;
     }
-    var name_buf: [MAX_PATH_LEN]u8 = undefined;
-    const resolved = resolvePath(path, &name_buf) orelse return null;
-    var entry = findInDir(resolved.dir_cluster, name_buf[0..resolved.name_len]);
-    if (entry == null and flags.create) {
-        const slot = findFreeDirSlot(resolved.dir_cluster) orelse return null;
-        if (!writeDirEntry(slot, name_buf[0..resolved.name_len], 0x20, 0, 0)) return null;
-        entry = findInDir(resolved.dir_cluster, name_buf[0..resolved.name_len]);
-    }
-    const found = entry orelse return null;
-    if (entryAttr(&found) & ATTR_DIRECTORY != 0 and !flags.directory) {
-        // Directory handles are reserved for directory-aware callers; an
-        // ordinary file open must never return a directory inode.
-        return null;
-    }
+    const resolved = resolvePath(path) orelse return null;
+    const entry = lookup(resolved.dir_cluster, resolved.name) catch return null;
+    const found = entry orelse blk: {
+        if (!flags.create or flags.directory) return null;
+        break :blk createDirEntry(resolved.dir_cluster, resolved.name, 0x20, 0) orelse return null;
+    };
+    const is_dir = entryAttr(&found.raw) & ATTR_DIRECTORY != 0;
+    if ((is_dir and (flags.write or flags.create or flags.truncate or flags.append)) or
+        (!is_dir and flags.directory)) return null;
 
-    var full_name: [MAX_PATH_LEN]u8 = undefined;
-    const full_len = cacheName(&found, &full_name);
     var idx: ?usize = null;
     var free_idx: ?usize = null;
     var i: usize = 0;
     while (i < file_cache.len) : (i += 1) {
         if (file_cache[i].used) {
-            if (file_cache[i].parent_cluster == resolved.dir_cluster and
-                file_cache[i].name_len == full_len and
-                namesEqual(file_cache[i].name[0..full_len], full_name[0..full_len]))
-            {
+            if (std.meta.eql(file_cache[i].slot, found.slot)) {
                 idx = i;
                 break;
             }
@@ -542,18 +611,16 @@ fn fat32Open(fs: *vfs.FileSystem, path: []const u8, flags: vfs.OpenFlags) ?*vfs.
     const cache_idx = idx orelse free_idx orelse return null;
     if (idx == null) {
         file_cache[cache_idx] = .{};
-        @memcpy(file_cache[cache_idx].name[0..full_len], full_name[0..full_len]);
-        file_cache[cache_idx].name_len = full_len;
-        file_cache[cache_idx].is_dir = entryAttr(&found) & ATTR_DIRECTORY != 0;
-        file_cache[cache_idx].first_cluster = entryFirst(&found);
-        file_cache[cache_idx].file_size = entrySize(&found);
-        file_cache[cache_idx].parent_cluster = resolved.dir_cluster;
+        file_cache[cache_idx].slot = found.slot;
+        file_cache[cache_idx].is_dir = is_dir;
+        file_cache[cache_idx].first_cluster = entryFirst(&found.raw);
+        file_cache[cache_idx].file_size = entrySize(&found.raw);
         file_cache[cache_idx].used = true;
         file_cache[cache_idx].ref_count = 1;
         if (cache_idx >= file_count) file_count = cache_idx + 1;
     } else {
-        file_cache[cache_idx].first_cluster = entryFirst(&found);
-        file_cache[cache_idx].file_size = entrySize(&found);
+        file_cache[cache_idx].first_cluster = entryFirst(&found.raw);
+        file_cache[cache_idx].file_size = entrySize(&found.raw);
         file_cache[cache_idx].ref_count += 1;
     }
 
@@ -676,56 +743,33 @@ fn fat32Readdir(fs: *vfs.FileSystem, path: []const u8, entries: []vfs.DirEntry) 
     _ = fs;
     var dir_cluster = root_cluster;
     if (path.len > 1) {
-        var name_buf: [MAX_PATH_LEN]u8 = undefined;
-        const resolved = resolvePath(path, &name_buf) orelse return 0;
-        const entry = findInDir(resolved.dir_cluster, name_buf[0..resolved.name_len]) orelse return 0;
+        const resolved = resolvePath(path) orelse return 0;
+        const entry = findInDir(resolved.dir_cluster, resolved.name) orelse return 0;
         if (entryAttr(&entry) & ATTR_DIRECTORY == 0) return 0;
-        const child = entryFirst(&entry);
-        if (child < 2 or child >= cluster_count + 2) return 0;
-        dir_cluster = child;
+        dir_cluster = entryFirst(&entry);
     }
 
     var out_count: usize = 0;
-    var current = dir_cluster;
-    var guard: u32 = 0;
-    while (current >= 2 and current < 0x0FFFFFF8 and guard < cluster_count + 2) : (guard += 1) {
-        const base = clusterToSector(current);
-        var sector_in_cluster: u32 = 0;
-        while (sector_in_cluster < sectors_per_cluster) : (sector_in_cluster += 1) {
-            var buf: [SECTOR_SIZE]u8 = undefined;
-            if (!readSector(base + sector_in_cluster, &buf)) return out_count;
-            var off: usize = 0;
-            while (off < SECTOR_SIZE and out_count < entries.len) : (off += DIR_ENTRY_SIZE) {
-                const entry: RawEntry = buf[off..][0..DIR_ENTRY_SIZE].*;
-                if (entry[0] == 0) return out_count;
-                if (entry[0] == 0xE5) continue;
-                if (entryAttr(&entry) & (ATTR_VOLUME_ID | ATTR_LONG_NAME) != 0) continue;
-                if (entry[0] == '.' and (entry[1] == 0 or entry[1] == ' ')) continue;
-                const name_len = buildShortName(&entry, &entries[out_count].name);
-                entries[out_count].name_len = name_len;
-                entries[out_count].file_type = if (entryAttr(&entry) & ATTR_DIRECTORY != 0) .directory else .file;
-                entries[out_count].size = entrySize(&entry);
-                out_count += 1;
-            }
-        }
-        current = nextCluster(current) orelse return out_count;
+    var reader: DirReader = .{ .cursor = .{ .cluster = dir_cluster } };
+    while (out_count < entries.len) {
+        const out = &entries[out_count];
+        const entry = (reader.next(&out.name, &out.name_len) catch break) orelse break;
+        if (std.mem.eql(u8, out.name[0..out.name_len], ".")) continue;
+        out.file_type = if (entryAttr(&entry.raw) & ATTR_DIRECTORY != 0) .directory else .file;
+        out.size = entrySize(&entry.raw);
+        out_count += 1;
     }
     return out_count;
 }
 
 fn fat32Mkdir(fs: *vfs.FileSystem, path: []const u8) bool {
     _ = fs;
-    var name_buf: [MAX_PATH_LEN]u8 = undefined;
-    const parent = resolvePath(path, &name_buf) orelse return false;
-    if (parent.name_len == 0) return false;
-    if (findInDir(parent.dir_cluster, name_buf[0..parent.name_len]) != null) return false;
-    const slot = findFreeDirSlot(parent.dir_cluster) orelse return false;
+    const parent = resolvePath(path) orelse return false;
+    if ((lookup(parent.dir_cluster, parent.name) catch return false) != null) return false;
     const cluster = allocateCluster() orelse return false;
-    if (!initDirCluster(cluster, parent.dir_cluster)) {
-        _ = writeFatEntry(cluster, 0);
-        return false;
-    }
-    if (!writeDirEntry(slot, name_buf[0..parent.name_len], ATTR_DIRECTORY, cluster, 0)) {
+    if (!initDirCluster(cluster, parent.dir_cluster) or
+        createDirEntry(parent.dir_cluster, parent.name, ATTR_DIRECTORY, cluster) == null)
+    {
         freeChain(cluster);
         return false;
     }
@@ -734,35 +778,26 @@ fn fat32Mkdir(fs: *vfs.FileSystem, path: []const u8) bool {
 
 fn fat32Unlink(fs: *vfs.FileSystem, path: []const u8) bool {
     _ = fs;
-    var name_buf: [MAX_PATH_LEN]u8 = undefined;
-    const resolved = resolvePath(path, &name_buf) orelse return false;
-    const entry = findInDir(resolved.dir_cluster, name_buf[0..resolved.name_len]) orelse return false;
-    if (entryAttr(&entry) & ATTR_DIRECTORY != 0) return false;
-    var cache_index: usize = 0;
-    while (cache_index < file_cache.len) : (cache_index += 1) {
-        const cached = &file_cache[cache_index];
-        if (cached.used and cached.parent_cluster == resolved.dir_cluster and
-            namesEqual(cached.name[0..cached.name_len], name_buf[0..resolved.name_len]) and
-            cached.ref_count > 0)
-        {
-            return false;
-        }
+    const resolved = resolvePath(path) orelse return false;
+    const entry = (lookup(resolved.dir_cluster, resolved.name) catch return false) orelse return false;
+    if (entryAttr(&entry.raw) & ATTR_DIRECTORY != 0) return false;
+    for (file_cache[0..file_count]) |cached| {
+        if (cached.used and cached.ref_count > 0 and std.meta.eql(cached.slot, entry.slot)) return false;
     }
-    const slot = findEntryLocation(resolved.dir_cluster, name_buf[0..resolved.name_len]) orelse return false;
-    var buf: [SECTOR_SIZE]u8 = undefined;
-    if (!readSector(slot.sector, &buf)) return false;
-    buf[slot.offset] = 0xE5;
-    if (!writeSector(slot.sector, &buf)) return false;
-    freeChain(entryFirst(&entry));
-    return true;
+    if (!deleteSlot(entry.slot)) return false;
+    var ok = true;
+    for (entry.long_slots[0..entry.long_count]) |slot| {
+        if (!deleteSlot(slot)) ok = false;
+    }
+    freeChain(entryFirst(&entry.raw));
+    return ok;
 }
 
 fn fat32Stat(fs: *vfs.FileSystem, path: []const u8) ?vfs.StatInfo {
     _ = fs;
     if (path.len == 0 or (path.len == 1 and path[0] == '/')) return .{ .file_type = .directory, .size = 0, .inode = root_cluster };
-    var name_buf: [MAX_PATH_LEN]u8 = undefined;
-    const resolved = resolvePath(path, &name_buf) orelse return null;
-    const entry = findInDir(resolved.dir_cluster, name_buf[0..resolved.name_len]) orelse return null;
+    const resolved = resolvePath(path) orelse return null;
+    const entry = findInDir(resolved.dir_cluster, resolved.name) orelse return null;
     return .{
         .file_type = if (entryAttr(&entry) & ATTR_DIRECTORY != 0) .directory else .file,
         .size = entrySize(&entry),
@@ -930,4 +965,115 @@ pub fn isMounted() bool {
 
 pub fn mountPoint() []const u8 {
     return mount_point_buf[0..mount_point_len];
+}
+
+const format_reserved = 32;
+const format_fats = 2;
+const format_backup = 6;
+const FormatLayout = struct {
+    sectors_per_cluster: u8,
+    fat_sectors: u32,
+    sectors: u32,
+    hidden: u32,
+};
+
+fn formatLayout(dev: *blockdev.BlockDevice) ?FormatLayout {
+    if (dev.sector_size != SECTOR_SIZE) return null;
+    const sectors = std.math.cast(u32, blockdev.totalSectors(dev)) orelse return null;
+    if (sectors < format_reserved + 65525) return null;
+    const hidden = if (partition.getPartitionFromDev(dev)) |part|
+        std.math.cast(u32, part.start_lba) orelse return null
+    else
+        0;
+
+    const available = sectors - format_reserved;
+    // Use 512-byte clusters on small volumes and 4 KiB once the volume is
+    // large enough. Increase the size further if cluster numbers would overflow.
+    var spc: u8 = if (sectors <= 1024 * 1024) 1 else 8;
+    while (spc <= 64) : (spc *= 2) {
+        var low: u32 = 1;
+        var high: u32 = @intCast((@as(u64, available / spc) + 2 + 127) / 128);
+        // Smallest FAT that can address the clusters left after both FAT copies.
+        while (low < high) {
+            const fat = low + (high - low) / 2;
+            const clusters = (available - fat * format_fats) / spc;
+            if (@as(u64, fat) * 128 >= @as(u64, clusters) + 2) high = fat else low = fat + 1;
+        }
+        const clusters = (available - low * format_fats) / spc;
+        if (clusters < 65525) return null;
+        if (clusters <= 0x0fffffee) return .{
+            .sectors_per_cluster = spc,
+            .fat_sectors = low,
+            .sectors = sectors,
+            .hidden = hidden,
+        };
+    }
+    return null;
+}
+
+pub fn checkFormat(dev: *blockdev.BlockDevice) error{ Mounted, ReadOnly, UnsupportedGeometry }!void {
+    if (partition.overlapsMount(dev)) return error.Mounted;
+    if (dev.read_only) return error.ReadOnly;
+    if (formatLayout(dev) == null) return error.UnsupportedGeometry;
+}
+
+/// Format a whole disk or one partition. The normal boot scan mounts it.
+pub fn format(dev: *blockdev.BlockDevice) error{ Mounted, ReadOnly, UnsupportedGeometry, WriteFailed, FlushFailed }!void {
+    try checkFormat(dev);
+    const layout = formatLayout(dev) orelse return error.UnsupportedGeometry;
+    if (partition.getPartitionFromDev(dev) == null) _ = partition.disconnect(dev);
+
+    var boot: [SECTOR_SIZE]u8 = @splat(0);
+    boot[0..3].* = .{ 0xeb, 0x58, 0x90 };
+    @memcpy(boot[3..11], "ZIRCOS  ");
+    writeU16(&boot, 11, SECTOR_SIZE);
+    boot[13] = layout.sectors_per_cluster;
+    writeU16(&boot, 14, format_reserved);
+    boot[16] = format_fats;
+    boot[21] = 0xf8;
+    writeU16(&boot, 24, 63);
+    writeU16(&boot, 26, 255);
+    writeU32(&boot, 28, layout.hidden);
+    writeU32(&boot, 32, layout.sectors);
+    writeU32(&boot, 36, layout.fat_sectors);
+    writeU32(&boot, 44, 2);
+    writeU16(&boot, 48, 1);
+    writeU16(&boot, 50, format_backup);
+    boot[64] = 0x80;
+    boot[66] = 0x29;
+    writeU32(&boot, 67, layout.sectors ^ layout.hidden ^ 0x5a495243);
+    @memcpy(boot[71..82], "NO NAME    ");
+    @memcpy(boot[82..90], "FAT32   ");
+    boot[90..92].* = .{ 0xeb, 0xfe }; // The filesystem has no BIOS boot program.
+    writeU16(&boot, 510, 0xaa55);
+
+    var info: [SECTOR_SIZE]u8 = @splat(0);
+    writeU32(&info, 0, 0x41615252);
+    writeU32(&info, 484, 0x61417272);
+    // The driver allocates by reading the FAT and does not track an FSInfo count.
+    writeU32(&info, 488, 0xffffffff);
+    writeU32(&info, 492, 0xffffffff);
+    writeU32(&info, 508, 0xaa550000);
+
+    const data = format_reserved + @as(u64, format_fats) * layout.fat_sectors;
+    var sector: u64 = 1;
+    var buf: [SECTOR_SIZE]u8 = @splat(0);
+    while (sector < data + layout.sectors_per_cluster) : (sector += 1) {
+        const contents: *const [SECTOR_SIZE]u8 = switch (sector) {
+            1, format_backup + 1 => &info,
+            format_backup => &boot,
+            else => blk: {
+                const first_fat = sector >= format_reserved and sector < data and
+                    (sector - format_reserved) % layout.fat_sectors == 0;
+                writeU32(&buf, 0, if (first_fat) 0x0ffffff8 else 0);
+                writeU32(&buf, 4, if (first_fat) FAT32_EOC else 0);
+                writeU32(&buf, 8, if (first_fat) FAT32_EOC else 0);
+                writeU16(&buf, 510, if (sector == 2 or sector == format_backup + 2) 0xaa55 else 0);
+                break :blk &buf;
+            },
+        };
+        if (!blockdev.writeSectors(dev, sector, 1, contents)) return error.WriteFailed;
+    }
+    if (!blockdev.writeSectors(dev, 0, 1, &boot)) return error.WriteFailed;
+    if (!blockdev.flush(dev)) return error.FlushFailed;
 }

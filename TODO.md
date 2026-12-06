@@ -235,8 +235,8 @@
 - [ ] Lua: no index/call postfix syntax (`t[1]` is a syntax error), multi-target assignment
       silently drops values, and function *expressions* parse then discard their body and
       leak two dupes. Parser recursion (`if a then` repeated) is still unbounded.
-- [ ] `fat32.zig` refuses to open a directory because `OpenFlags.directory` is never set
-      by any caller, so `vfs.open("subdir")` fails on FAT32 while FAT16 succeeds.
+- [x] FAT32 supports read-only subdirectory opens, long filenames, and formatting a
+      selected disk or partition. `tools/test_fat32_format.py` verifies image compatibility.
 - [ ] `vfs.resolvePath` silently truncates at 255 bytes and returns a slice into one global
       buffer, so an over-long path can resolve to a different existing file and the result
       is invalid across a re-entrant call.

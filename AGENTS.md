@@ -122,6 +122,7 @@ multi-controller USB, and — when `disk.img` exists — one with
 | `tools/test_ftdi.zig` | Host-side test of the FTDI chip protocol: the baud divisors, the chip IDs, the status bits. |
 | `tools/test_hidpp.zig` | Host-side test of the HID++ protocol: the report formats, the requests, the feature table. |
 | `tools/test_hid_report.zig` | Host-side test of the HID report descriptor parser, using QEMU's keyboard/tablet descriptors and a numbered receiver descriptor. |
+| `tools/test_fat32_format.py` | Formats a whole disk and an MBR partition in QEMU, checks directory/LFN operations, then verifies each volume with `fsck.fat -n` and `mcopy`. Run against a production ISO. |
 | `tools/test_fat32_log.py` | Boots a FAT32 image and checks mount, `KERNEL.LOG`, nested dirs, multi-cluster append/copy. |
 | `tools/test_disk_safety.py` | Boots `kernel.iso` with temporary disks, checks `lsblk`, confirmation and mount refusal, compares SHA-256 hashes, and injects write/cache-flush errors. The optional `--case timeout` requires QEMU blkdebug with `delay-ns` support. |
 | `tools/create_guest_disk.py` | Builds the sample guest kernels and copies them into `disk.img` under `/vms/`. |
@@ -352,7 +353,7 @@ that is not an error.
   surface **and** the NIC dispatcher.
 - `src/fs/` — vfs (including append flags and cursor-aware directory reads), ramfs (mounted
   at `/` plus `/dev`, `/tmp`, `/etc`), blockdev, partition (MBR/GPT), fat16 (legacy
-  `/mnt/disk` fallback), fat32 (512-byte-sector, 8.3-name MVP).
+  `/mnt/disk` fallback), fat32 (512-byte sectors, VFAT long names).
 - `src/programs/` — one file per shell command (dispatch via `command_table` in `shell.zig`)
   plus the dillo browser package `dillo/` (browser, css, entities, html, layout, mod, url)
   and its engines `dillo_engine.zig` / `js_engine.zig` (both at `src/programs/` top level).
@@ -681,16 +682,19 @@ serial log, the way the other drivers in the tree do.
   that reason.
 - **Disk/FAT16/FAT32:** `run.sh`/`run.bat` create a raw 64 MB `disk.img` if missing. Boot
   scans providers and partitions once, then mounts FAT16 at `/mnt/disk` and probes FAT32
-  (512-byte sectors, 8.3 names, one static volume in the MVP) at `/mnt/disk` or `/log`; a
+  (512-byte sectors, one mounted FAT32 volume) at `/mnt/disk` or `/log`; a
   FAT32 volume labelled `ZLOG` wins over an unlabelled candidate. `klog` stores
   `/KERNEL.LOG` through a 64 KiB async RAM queue with early-boot replay and best-effort
   panic flush; `klog status|flush|dump|clear` is available. `tools/test_fat32_log.py`
   validates a 1 GiB image, nested files, multi-cluster append/copy, and a cluster above
   `0xFFFF`. `lsblk` lists device names, parent disks, capacity, mount state and access.
-  `mkfs <device>` creates FAT16 after displaying the selected size and reading an exact
-  `yes`. It refuses overlapping mounts and verifies that the selected registration has
-  survived any USB hotplug during confirmation. Formatting succeeds after the block device
-  flushes. The new filesystem can be picked up by the normal boot scan. `vfs.isStaticHandle` prevents `kfree` on the
+  `mkfs <device>` creates FAT16 by default. Use `mkfs <device> fat32` for a FAT32 disk
+  or partition. Both display the selected size, require an exact `yes`, and refuse overlapping
+  mounts. The shell rechecks the selected registration after confirmation to catch USB
+  hotplug. Formatting succeeds after the block device
+  flushes. The normal boot scan picks up the new filesystem. FAT32 reads and creates VFAT
+  long names up to the VFS path limit (255 UTF-8 bytes including the mount path). Read-only
+  opens accept subdirectories. `vfs.isStaticHandle` prevents `kfree` on the
   static `open_files` BSS array — don't "fix" handle allocation in a way that bypasses it.
 - **Framebuffer/GUI:** `src/entry.S` requests a linear 1024x768x32 framebuffer (multiboot
   VIDEO flag). **The bootloader is Limine, and it sets the video mode itself** — there is

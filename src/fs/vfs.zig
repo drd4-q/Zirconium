@@ -22,8 +22,10 @@ pub const OpenFlags = struct {
 };
 
 // Directory entry
+pub const MAX_NAME_BYTES = 255;
+
 pub const DirEntry = struct {
-    name: [64]u8,
+    name: [MAX_NAME_BYTES]u8,
     name_len: usize,
     file_type: FileType,
     size: u64,

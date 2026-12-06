@@ -154,7 +154,7 @@ def add_fat32_file(image: Path, name: str, first_cluster: int, payload: bytes) -
         struct.pack_into("<I", entry, 28, len(payload))
 
         root_sector = partition_base + data_start * SECTOR
-        f.seek(root_sector + 32)  # slot 1; slot 0 is left for KERNEL.LOG
+        f.seek(root_sector)  # A zero entry would terminate the directory before this file.
         f.write(entry)
 
         fat_offset = first_cluster * 4

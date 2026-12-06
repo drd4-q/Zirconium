@@ -6,6 +6,8 @@ const serial = @import("../system/serial.zig");
 
 const MAX_PATH: usize = 256;
 
+var ls_entries: [128]vfs.DirEntry = undefined;
+
 pub fn cmdLs(args: []const u8) void {
     var path_buf: [MAX_PATH]u8 = undefined;
     var path_len: usize = 0;
@@ -28,8 +30,8 @@ pub fn cmdLs(args: []const u8) void {
         }
     }
 
-    var entries: [128]vfs.DirEntry = undefined;
-    const count = vfs.readdir(path_buf[0..path_len], &entries);
+    const entries = &ls_entries;
+    const count = vfs.readdir(path_buf[0..path_len], entries);
 
     if (count == 0) {
         // Check if it's a file
