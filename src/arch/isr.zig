@@ -28,7 +28,14 @@ pub const InterruptFrame = extern struct {
     rflags: u64,
     rsp: u64,
     ss: u64,
+
+    /// Valid only for a frame on an assembly entry stack in isr.S.
+    pub fn fpuState(self: *InterruptFrame) *align(16) FpuState {
+        return @ptrFromInt(@intFromPtr(self) - @sizeOf(FpuState));
+    }
 };
+
+pub const FpuState = [512]u8;
 
 pub const IrqHandler = *const fn (frame: *InterruptFrame) void;
 

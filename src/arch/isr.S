@@ -77,6 +77,21 @@ IRQ 13, 45
 IRQ 14, 46
 IRQ 15, 47
 
+# Both hardware entries and syscall_entry_64 start at a 16-byte stack
+# boundary. Five iretq words, two vector/error words and 15 GPRs total
+# 176 bytes. The 512-byte FXSAVE area preserves alignment for the C call.
+.macro CALL_WITH_FPU handler
+    subq $512, %rsp
+    fxsave64 (%rsp)
+    # C code must run with kernel FP controls even if the user unmasks faults.
+    fninit
+    ldmxcsr .Lkernel_mxcsr(%rip)
+    leaq 512(%rsp), %rdi
+    call \handler
+    fxrstor64 (%rsp)
+    addq $512, %rsp
+.endm
+
 isr_common:
     cld
     pushq %rax
@@ -95,8 +110,7 @@ isr_common:
     pushq %r14
     pushq %r15
 
-    movq %rsp, %rdi
-    call isr_handler
+    CALL_WITH_FPU isr_handler
 
     popq %r15
     popq %r14
@@ -145,8 +159,7 @@ syscall_entry:
     pushq %r14
     pushq %r15
 
-    movq %rsp, %rdi
-    call syscall_handler
+    CALL_WITH_FPU syscall_handler
 
     popq %r15
     popq %r14
@@ -193,8 +206,7 @@ win_thunk_entry:
     pushq %r14
     pushq %r15
 
-    movq %rsp, %rdi
-    call win_thunk_handler
+    CALL_WITH_FPU win_thunk_handler
 
     popq %r15
     popq %r14
@@ -225,7 +237,7 @@ win_thunk_entry:
 # rewrite CS/SS/RSP/RIP wholesale (exec) or not return at all (exit).
 #
 # The scratch globals are safe without a per-CPU area because only the BSP runs
-# user tasks and the scheduler is not preemptive (APs idle in ap_entry).
+# user tasks. FMASK keeps interrupts disabled across the stack switch.
 .global syscall_entry_64
 syscall_entry_64:
     cld
@@ -258,8 +270,7 @@ syscall_entry_64:
     pushq %r14
     pushq %r15
 
-    movq %rsp, %rdi
-    call syscall_handler
+    CALL_WITH_FPU syscall_handler
 
     popq %r15
     popq %r14
@@ -303,7 +314,8 @@ load_idt:
     lidt (%rdi)
     ret
 
-# switch_to_user(rdi=user_rsp, rsi=user_rip, rdx=user_cs, rcx=user_ss, r8=user_rflags)
+# switch_to_user(rdi=user_rsp, rsi=user_rip, rdx=user_cs, rcx=user_ss,
+#                r8=user_rflags, r9=fpu_state)
 .global switch_to_user
 switch_to_user:
     cld
@@ -324,6 +336,8 @@ switch_to_user:
     pushq %r8   # RFLAGS
     pushq %rdx  # CS
     pushq %rsi  # RIP
+
+    fxrstor64 (%r9)
 
     # Clear all GPRs to prevent information leak to user space
     xorq %rax, %rax
@@ -348,6 +362,8 @@ switch_to_user:
 .global sys_exit_return
 sys_exit_return:
     cld
+    fninit
+    ldmxcsr .Lkernel_mxcsr(%rip)
     # Switch back to kernel stack
     movq scheduler_kernel_rsp(%rip), %rsp
 
@@ -361,6 +377,11 @@ sys_exit_return:
 
     sti
     ret
+
+.section .rodata
+.balign 4
+.Lkernel_mxcsr:
+    .long 0x1f80
 
 .data
 .global scheduler_kernel_rsp

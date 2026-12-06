@@ -122,7 +122,7 @@
 - [ ] Second-spawn race: a spawn right after another task's exit occasionally hangs inside file read (REGS show kernel spin, IF=0, rep-movs-sized RCX); single spawns and some sequences work — needs virtio/kalloc trace
 - [ ] xHCI downstream hub/hotplug: root-port `usb-kbd`/`usb-tablet` enumeration and interrupt/bulk paths now work on QEMU; internal USB2 hubs and reconnect events still need full traversal/teardown
 - [ ] Real time-of-day clock feeding gettimeofday/clock_gettime/_time64 (currently PIT ticks since boot)
-- [ ] Math double-args (sin/pow/...) need XMM state in InterruptFrame before UCRT math can bind
+- [ ] Marshal Win64 floating-point arguments and results through the saved XMM state for UCRT math bindings.
 
 ### DynamicalKVM (hypervisor)
 - [x] Declarative guest profiles (device set, CPU model, display, RAM) — `src/kvm/profile.zig`
@@ -212,10 +212,11 @@
 - [ ] The user stack (0x7FFE_0000) is mapped through the *shared kernel* PD, and exit
       frees the frames without clearing the PT entries, leaving them user-writable
       through a page table shared with the kernel and every other task.
-- [ ] `winapi.dispatch` declares ~60 KB of locals across its switch arms against a 16 KB
-      task kernel stack; a Debug build reserves the full sum on every thunk call and
-      overflows into the rest of `Task`. Move the large buffers into `noinline` helpers or
-      grow `task.KERNEL_SIZE`.
+- [x] Preserve x87, MXCSR and XMM0–XMM15 on kernel entry and ring-3 task switches. Native fork
+      inherits the live image. Successful exec and execve reset it. The boot self-test checks
+      INT 0x80 and timer preemption for both ring-3 tasks.
+- [x] Keep Win32 thunk dispatch within the 16 KiB task kernel stack. Reuse large buffers
+      outside the stack and isolate formatting and string handling from the general dispatcher.
 - [ ] The native syscall ABI validates no user pointers or lengths: `SYS_WRITE`/`SYS_SEND`
       hand raw ring-3 pointers and 64-bit counts to the VGA and TCP code. Route them
       through `uaccess` and cap the length.

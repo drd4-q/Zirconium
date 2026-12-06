@@ -45,6 +45,7 @@ pub export fn _start() callconv(.c) noreturn {
     write(1, "\n[USER] Hello from Ring 3 (user space)!\n");
     write(3, "[USER] Hello from Ring 3 (user space)!\n");
     write(3, "[USER-SERIAL] Hello from Ring 3!\n");
+    @import("fpu_test.zig").run(3, write);
 
     const sock = socket();
     if (sock < 8) {

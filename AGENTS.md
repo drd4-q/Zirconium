@@ -69,9 +69,10 @@ Then boots QEMU headless:
 -netdev user,id=net0 -device e1000,... -no-reboot
 ```
 
-**No disk, no framebuffer, no `-d int`.** It reads serial, waits up to **45 s** for the
-terminal marker `[USER-HEAP] free + reuse OK`, writes everything to `serial_test.log`, then
-asserts these 10 raw substrings:
+**No disk, no framebuffer, no `-d int`.** It reads serial, waits up to **45 s** for
+`[SCHED] preemptions=`, and writes everything to `serial_test.log`. It requires a positive
+preemption count, four `[FPU] OK` markers for tasks 2 and 3 (`int80` and `preemption`),
+and the following 10 raw substrings:
 
 `[BOOT] Kernel loaded`, `[BOOT] System init done`, `[MEM] Physical memory manager initialized`, `[APIC] Local APIC timer initialized`, `[SMP] AP CPU 1 online`, `[USER] Hello from Ring 3 (user space)!`, `[USER-NET] Created socket via sys_socket`, `[USER-NET] Connected to 10.0.2.2:80 via sys_connect`, `[USER-HEAP] malloc(64)+malloc(128) via SYS_BRK OK`, `[USER-HEAP] free + reuse OK`.
 
@@ -392,6 +393,26 @@ output in the log is the proof — and its busy loop **must** contain something 
 cannot delete (an empty `while` is removed in ReleaseFast, which made the task finish in
 10 ms and look like a non-preemption).
 
+**FPU and SSE context:** `isr_common`, `syscall_entry`, `win_thunk_entry` and
+`syscall_entry_64` all put a 512-byte `FXSAVE64` image directly below the unchanged
+`InterruptFrame`. In 64-bit mode the CPU aligns the hardware stack before the pushes.
+`syscall_entry_64` starts from a 16-byte-aligned task stack and synthesizes the same frame.
+The five return words, two vector/error words and 15 GPRs use 176 bytes. Both `FXSAVE64`
+and the C call therefore start at a 16-byte boundary after another 512 bytes are reserved.
+Entry loads the kernel's default x87 and MXCSR controls. The epilogue restores the image
+with `FXRSTOR64`. Pass only live assembly frames to `InterruptFrame.fpuState()` and the
+scheduler frame-copy helpers. On a user-to-user switch the scheduler saves the outgoing
+image into `Task.fpu_state` and installs the incoming one before returning. Native fork
+copies the live image. A successful `exec` or Linux `execve` installs a fresh image with FCW
+`0x037f` and MXCSR `0x1f80`. This is eager x87/SSE switching. Keep AVX disabled.
+The self-test spinner uses a private ELF stack so its snapshots stay separate from task 3
+while the normal user stack still uses a shared page directory.
+
+**Win32 thunk stack:** the 16 KiB task stack includes the 688-byte assembly entry area.
+Win32 calls run on the BSP with interrupts masked. Large string and formatting buffers
+share one 8 KiB scratch area outside the stack. The formatter and string handlers have
+separate frames so their calls leave room for `cFormat` and VFS work in Debug builds.
+
 **NX / user isolation:** `entry.S` sets EFER.NXE (bit 11) and marks the identity map
 non-executable through PTE bit 63. **NX is not privilege-dependent**, so the first
 `EXEC_PD_ENTRIES` (6 MB) 2 MB pages stay executable for the kernel image and its page
@@ -447,8 +468,8 @@ via `system/env.zig`. PE tasks get a fake TEB (GS_BASE → zeroed pages; CRT sta
 startup no-ops, stdio over pseudo-FILE*, a C-printf engine driven both by Win64 register
 varargs (rdx/r8/r9 + stack) and MSVC `va_list` structures
 (`__stdio_common_vfprintf/vsprintf`), string/memory/wcs helpers, `_open/_read/_write/_close`
-on VFS fds, WinSock 2 basics. **Math functions taking double args are NOT bindable** — the
-InterruptFrame has no XMM state. Real-app status (TODO): busybox ✓, uutils coreutils ✓
+on VFS fds, WinSock 2 basics. UCRT math bindings still need to marshal their XMM arguments
+and results through the FPU image below the thunk frame. Real-app status (TODO): busybox ✓, uutils coreutils ✓
 (`ls`, `cu`), jq.exe loads but crashes late-CRT, curl.exe/rg.exe hit unimplemented imports.
 
 ## User-space (ring 3)

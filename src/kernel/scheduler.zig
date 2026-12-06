@@ -325,7 +325,7 @@ pub fn runAll() void {
     port.serialWrite("\n");
 }
 
-extern fn switch_to_user(user_rsp: u64, user_rip: u64, user_cs: u64, user_ss: u64, user_rflags: u64) void;
+extern fn switch_to_user(user_rsp: u64, user_rip: u64, user_cs: u64, user_ss: u64, user_rflags: u64, fpu_state: *align(16) const isr.FpuState) void;
 
 fn jumpToUser(t: *task.Task) void {
     // Save kernel CR3
@@ -359,6 +359,7 @@ fn jumpToUser(t: *task.Task) void {
         t.saved_state.cs,
         t.saved_state.ss,
         t.saved_state.rflags,
+        &t.fpu_state,
     );
 }
 
@@ -374,8 +375,8 @@ fn jumpToUser(t: *task.Task) void {
 // path intact while making fork() children actually run.
 
 /// Copy the architecture-visible part of a task's saved state into an interrupt
-/// frame, so the frame's `iretq` resumes exactly that task.
-pub fn loadStateIntoFrame(frame: *isr.InterruptFrame, t: *task.Task) void {
+/// frame built by isr.S so the assembly epilogue resumes exactly that task.
+fn loadStateIntoFrame(frame: *isr.InterruptFrame, t: *task.Task) void {
     const s = &t.saved_state;
     frame.rax = s.rax;
     frame.rbx = s.rbx;
@@ -397,9 +398,10 @@ pub fn loadStateIntoFrame(frame: *isr.InterruptFrame, t: *task.Task) void {
     frame.rflags = s.rflags | 0x200; // IF=1: a task never resumes with IRQs off
     frame.cs = s.cs;
     frame.ss = s.ss;
+    frame.fpuState().* = t.fpu_state;
 }
 
-/// Inverse of loadStateIntoFrame: bank the interrupted registers.
+/// Bank the interrupted registers from a live frame built by isr.S.
 pub fn saveFrameToState(frame: *isr.InterruptFrame, t: *task.Task) void {
     const s = &t.saved_state;
     s.rax = frame.rax;
@@ -422,6 +424,7 @@ pub fn saveFrameToState(frame: *isr.InterruptFrame, t: *task.Task) void {
     s.rflags = frame.rflags;
     s.cs = frame.cs;
     s.ss = frame.ss;
+    t.fpu_state = frame.fpuState().*;
 }
 
 /// Install everything a task needs to be *the* current one: page tables, the
@@ -460,7 +463,7 @@ pub var preempted_from: i32 = -1;
 
 /// Resume `next` through `frame`, switching away from whatever is running now.
 /// Called from interrupt context; it does not return to the old task.
-pub fn switchToTaskInFrame(frame: *isr.InterruptFrame, next: usize) void {
+fn switchToTaskInFrame(frame: *isr.InterruptFrame, next: usize) void {
     const cur_signed = current_task;
     if (cur_signed >= 0 and @as(usize, @intCast(cur_signed)) != next) {
         const cur: usize = @intCast(cur_signed);

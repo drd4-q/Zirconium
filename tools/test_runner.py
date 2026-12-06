@@ -5,8 +5,9 @@ Executes zig build, launches QEMU in headless stdio mode, sends shell test comma
 and validates kernel boot, APIC timer, COW, ring 3 user space, and Socket API.
 """
 
-import sys
+import re
 import subprocess
+import sys
 import time
 import threading
 import os
@@ -178,6 +179,10 @@ def main():
         "[USER-NET] Connected to 10.0.2.2:80 via sys_connect",
         "[USER-HEAP] malloc(64)+malloc(128) via SYS_BRK OK",
         "[USER-HEAP] free + reuse OK",
+        "[FPU] OK task 2 int80",
+        "[FPU] OK task 2 preemption",
+        "[FPU] OK task 3 int80",
+        "[FPU] OK task 3 preemption",
     ]
     matched_flags = {m: False for m in expected_matches}
 
@@ -213,7 +218,7 @@ def main():
                 break
             text_line = line.decode("utf-8", errors="ignore")
             collected.append(text_line)
-            if "[USER-HEAP] free + reuse OK" in text_line:
+            if text_line.startswith("[SCHED] preemptions="):
                 done_event.set()
 
     t = threading.Thread(target=reader, daemon=True)
@@ -252,6 +257,12 @@ def main():
         if not found:
             all_passed = False
         print(f"  [{status}] Assert output contains: '{expected}'")
+
+    preempted = re.search(r"^\[SCHED\] preemptions=[1-9][0-9]*\b", content, re.MULTILINE) is not None
+    fp_ok = "[FPU] FAIL" not in content
+    print(f"  [{'PASSED' if preempted else 'FAILED'}] Scheduler preempted a ring-3 task")
+    print(f"  [{'PASSED' if fp_ok else 'FAILED'}] No FPU preservation failures")
+    all_passed = all_passed and preempted and fp_ok
 
     if all_passed:
         print("\nALL INTEGRATION TESTS PASSED CLEANLY! (100% SUCCESS)\n")

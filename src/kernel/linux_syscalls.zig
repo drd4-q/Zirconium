@@ -734,6 +734,8 @@ fn sysExecve(frame: *isr.InterruptFrame, t: *task.Task, path_ptr: u64, argv_ptr:
     frame.cs = t.saved_state.cs;
     frame.ss = t.saved_state.ss;
     frame.rax = 0;
+    t.fpu_state = task.initial_fpu_state;
+    frame.fpuState().* = t.fpu_state;
 
     if (t.personality == .linux and t.fs_base != 0) {
         msr.setFsBase(t.fs_base);

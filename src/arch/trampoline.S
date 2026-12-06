@@ -63,7 +63,7 @@ trampoline_pm32:
 
     # Enable paging: PG=1 | PE=1
     movl %cr0, %eax
-    andl $~(1 << 2), %eax
+    andl $~((1 << 2) | (1 << 3)), %eax # EM=0, TS=0 for eager FPU saves
     orl  $((1 << 31) | (1 << 1) | 1), %eax
     movl %eax, %cr0
 

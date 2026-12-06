@@ -26,8 +26,21 @@ fn exit(code: u64) noreturn {
     while (true) {}
 }
 
-pub export fn _start() callconv(.c) noreturn {
+// The regular user stack is currently mapped through a shared page directory.
+// Keep the spinner's spills and FXSAVE buffers in its private ELF image so a
+// stack mapping bug cannot change the result of the context-switch probe.
+export var test2_stack: [16384]u8 align(16) = undefined;
+
+pub export fn _start() callconv(.naked) noreturn {
+    asm volatile (
+        \\leaq test2_stack + 16384(%%rip), %%rsp
+        \\call test2Main
+    );
+}
+
+export fn test2Main() callconv(.c) noreturn {
     write(3, "[USER2] started\n");
+    @import("fpu_test.zig").run(2, write);
 
     // Busy user-mode work between syscalls. The loop body must be something
     // the optimizer cannot delete: an empty `while (i < N) {}` is removed

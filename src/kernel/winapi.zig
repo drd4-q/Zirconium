@@ -626,13 +626,17 @@ const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120;
 
+// The BSP handles ring-3 INT 0x81 with interrupts masked. Reserve storage
+// once for the single active thunk instead of on its 16 KiB task stack.
+var thunk_scratch: [8192]u8 = undefined;
+
 /// Handler for INT 0x81, exported for the assembly stub in arch/isr.S.
 pub export fn win_thunk_handler(frame: *isr.InterruptFrame) callconv(.c) void {
     dispatch(frame);
 }
 
 /// Handler for INT 0x81. Called from `win_thunk_handler`.
-pub fn dispatch(frame: *isr.InterruptFrame) void {
+fn dispatch(frame: *isr.InterruptFrame) void {
     const idx = scheduler.current_task;
     if (idx < 0) {
         serial.serialWrite("[WIN32] Thunk called with no current task\n");
@@ -646,7 +650,14 @@ pub fn dispatch(frame: *isr.InterruptFrame) void {
         process.exitCurrent(-1);
     }
     const f: Func = @enumFromInt(id);
+    switch (f) {
+        .strlen, .strcpy, .strcat, .strcmp, .strncmp, .strchr, .strrchr, .strstr => dispatchStrings(frame, f),
+        .printf, .sprintf, ._snprintf, .snprintf, .__stdio_common_vfprintf, .__stdio_common_vsprintf => dispatchFormat(frame, t, f),
+        else => dispatchGeneral(frame, t, f),
+    }
+}
 
+noinline fn dispatchGeneral(frame: *isr.InterruptFrame, t: *task.Task, f: Func) void {
     const a1 = frame.rcx;
     const a2 = frame.rdx;
     const a3 = frame.r8;
@@ -805,64 +816,8 @@ pub fn dispatch(frame: *isr.InterruptFrame) void {
             ret64(frame, 0);
         },
         // ---- CRT: strings (C strings live in user memory) --------------------
-        .strlen => {
-            var buf: [4096]u8 = undefined;
-            const s = uaccess.readCStr(a1, &buf) orelse return ret64(frame, 0);
-            ret64(frame, s.len);
-        },
-        .strcpy, .strcat => {
-            var src_buf: [4096]u8 = undefined;
-            var dst_buf: [4096]u8 = undefined;
-            const src = uaccess.readCStr(a2, &src_buf) orelse return ret64(frame, a1);
-            var dst_len: usize = 0;
-            if (f == .strcat) {
-                const cur = uaccess.readCStr(a1, &dst_buf) orelse return ret64(frame, a1);
-                dst_len = cur.len;
-            }
-            _ = uaccess.writeBytes(a1 + dst_len, src);
-            _ = uaccess.writeU8(a1 + dst_len + src.len, 0);
-            ret64(frame, a1);
-        },
-        .strcmp, .strncmp => {
-            var b1: [1024]u8 = undefined;
-            var b2: [1024]u8 = undefined;
-            const s1 = uaccess.readCStr(a1, &b1) orelse return ret64(frame, 0);
-            const s2 = uaccess.readCStr(a2, &b2) orelse return ret64(frame, 0);
-            const max: usize = if (f == .strncmp) @intCast(@min(a3, s1.len + 1)) else s1.len + 1;
-            var i: usize = 0;
-            while (i < max) : (i += 1) {
-                const c1: u8 = if (i < s1.len) s1[i] else 0;
-                const c2: u8 = if (i < s2.len) s2[i] else 0;
-                if (c1 != c2) return ret64(frame, if (c1 < c2) @as(u64, @bitCast(@as(i64, -1))) else 1);
-                if (c1 == 0) break;
-            }
-            ret64(frame, 0);
-        },
-        .strchr, .strrchr => {
-            var buf: [4096]u8 = undefined;
-            const s = uaccess.readCStr(a1, &buf) orelse return ret64(frame, 0);
-            const needle: u8 = @truncate(a2);
-            if (needle == 0) return ret64(frame, a1 + s.len);
-            if (f == .strchr) {
-                for (s, 0..) |ch, i| {
-                    if (ch == needle) return ret64(frame, a1 + i);
-                }
-            } else {
-                var i: usize = s.len;
-                while (i > 0) : (i -= 1) {
-                    if (s[i - 1] == needle) return ret64(frame, a1 + i - 1);
-                }
-            }
-            ret64(frame, 0);
-        },
-        .strstr => {
-            var b1: [4096]u8 = undefined;
-            var b2: [1024]u8 = undefined;
-            const hay = uaccess.readCStr(a1, &b1) orelse return ret64(frame, 0);
-            const needle = uaccess.readCStr(a2, &b2) orelse return ret64(frame, 0);
-            if (std.mem.indexOf(u8, hay, needle)) |pos| return ret64(frame, a1 + pos);
-            ret64(frame, 0);
-        },
+        .strlen, .strcpy, .strcat, .strcmp, .strncmp, .strchr, .strrchr, .strstr => unreachable,
+
         .toupper, .tolower => {
             const ch: u8 = @truncate(a2);
             ret64(frame, if (f == .toupper) std.ascii.toUpper(ch) else std.ascii.toLower(ch));
@@ -894,8 +849,8 @@ pub fn dispatch(frame: *isr.InterruptFrame) void {
         .atexit => ret64(frame, 0),
         // ---- CRT: console output ---------------------------------------------
         .puts => {
-            var buf: [4096]u8 = undefined;
-            const s = uaccess.readCStr(a1, &buf) orelse return ret64(frame, @as(u64, @bitCast(@as(i64, -1))));
+            const buf = thunk_scratch[0..][0..4096];
+            const s = uaccess.readCStr(a1, buf) orelse return ret64(frame, @as(u64, @bitCast(@as(i64, -1))));
             _ = fdtable.write(t, fdtable.STDOUT, s);
             _ = fdtable.write(t, fdtable.STDOUT, "\n");
             ret64(frame, 1);
@@ -905,31 +860,8 @@ pub fn dispatch(frame: *isr.InterruptFrame) void {
             _ = fdtable.write(t, fdtable.STDOUT, &[1]u8{ch});
             ret64(frame, @as(u8, ch));
         },
-        .printf => {
-            var buf: [4096]u8 = undefined;
-            var fb: [1024]u8 = undefined;
-            const fmt = uaccess.readCStr(a1, &fb) orelse return ret64(frame, @as(u64, @bitCast(@as(i64, -1))));
-            var iter = ArgIter{ .frame = frame, .next = 1 };
-            const n = cFormat(&buf, fmt, &iter);
-            _ = fdtable.write(t, fdtable.STDOUT, buf[0..n]);
-            ret64(frame, n);
-        },
-        .sprintf, ._snprintf, .snprintf => {
-            const dst = a1;
-            const cap: u64 = if (f == .sprintf) 4096 else a2;
-            var fb: [1024]u8 = undefined;
-            const fmt = uaccess.readCStr(if (f == .sprintf) a2 else a3, &fb) orelse return ret64(frame, 0);
-            var out: [4096]u8 = undefined;
-            var iter = ArgIter{
-                .frame = frame,
-                .next = if (f == .sprintf) 2 else 3,
-            };
-            const n = cFormat(&out, fmt, &iter);
-            const copy = @min(n, @min(cap -| 1, out.len));
-            _ = uaccess.writeBytes(dst, out[0..copy]);
-            _ = uaccess.writeU8(dst + copy, 0);
-            ret64(frame, n);
-        },
+        .printf, .sprintf, ._snprintf, .snprintf, .__stdio_common_vfprintf, .__stdio_common_vsprintf => unreachable,
+
         // ---- WinSock 2 -------------------------------------------------------
         .WSAStartup => {
             // Fill the WSADATA fields programs actually read: version pair and
@@ -1138,8 +1070,8 @@ pub fn dispatch(frame: *isr.InterruptFrame) void {
             ret64(frame, @as(u64, @intCast(n)) / @max(a2, 1));
         },
         .fputs => {
-            var b: [4096]u8 = undefined;
-            const s = uaccess.readCStr(a1, &b) orelse return ret64(frame, @bitCast(@as(i64, -1)));
+            const b = thunk_scratch[0..][0..4096];
+            const s = uaccess.readCStr(a1, b) orelse return ret64(frame, @bitCast(@as(i64, -1)));
             const fd = streamToFd(a2) orelse return ret64(frame, @bitCast(@as(i64, -1)));
             _ = fdtable.write(t, fd, s);
             ret64(frame, 1);
@@ -1234,8 +1166,8 @@ pub fn dispatch(frame: *isr.InterruptFrame) void {
             ret64(frame, 0);
         },
         .strnlen => {
-            var b: [4096]u8 = undefined;
-            const full = uaccess.readCStr(a1, &b) orelse return ret64(frame, 0);
+            const b = thunk_scratch[0..][0..4096];
+            const full = uaccess.readCStr(a1, b) orelse return ret64(frame, 0);
             ret64(frame, @min(full.len, a2));
         },
         .strspn => {
@@ -1257,18 +1189,18 @@ pub fn dispatch(frame: *isr.InterruptFrame) void {
             ret64(frame, k);
         },
         ._strdup => {
-            var b: [1024]u8 = undefined;
-            const s = uaccess.readCStr(a1, &b) orelse return ret64(frame, 0);
+            const b = thunk_scratch[0..][0..1024];
+            const s = uaccess.readCStr(a1, b) orelse return ret64(frame, 0);
             const p = heapAlloc(t, s.len + 1, false) orelse return ret64(frame, 0);
             _ = uaccess.writeBytes(p, s);
             _ = uaccess.writeU8(p + s.len, 0);
             ret64(frame, p);
         },
         ._strnicmp => {
-            var b1: [512]u8 = undefined;
-            var b2: [512]u8 = undefined;
-            const s1 = uaccess.readCStr(a1, &b1) orelse return ret64(frame, 0);
-            const s2 = uaccess.readCStr(a2, &b2) orelse return ret64(frame, 0);
+            const b1 = thunk_scratch[0..][0..512];
+            const b2 = thunk_scratch[512..][0..512];
+            const s1 = uaccess.readCStr(a1, b1) orelse return ret64(frame, 0);
+            const s2 = uaccess.readCStr(a2, b2) orelse return ret64(frame, 0);
             const max: usize = @intCast(@min(a3, @max(s1.len, s2.len)));
             var i: usize = 0;
             while (i < max) : (i += 1) {
@@ -1346,33 +1278,6 @@ pub fn dispatch(frame: *isr.InterruptFrame) void {
             if (neg) v = -v;
             if (f == .strtol and a2 != 0) _ = uaccess.writeU64(a2, a1 + i);
             ret64(frame, @bitCast(v));
-        },
-
-        // ---- UCRT printf core -----------------------------------------------
-        .__stdio_common_vfprintf => {
-            // (options, stream, format, locale, va_list)
-            var fb: [1024]u8 = undefined;
-            const fmtv = uaccess.readCStr(a3, &fb) orelse return ret64(frame, @bitCast(@as(i64, -1)));
-            var it = VaListIter.init(stackArg(frame, 4)) orelse return ret64(frame, @bitCast(@as(i64, -1)));
-            var out: [4096]u8 = undefined;
-            const n = cFormat(&out, fmtv, &it);
-            const fd = streamToFd(a2) orelse fdtable.STDOUT;
-            _ = fdtable.write(t, fd, out[0..n]);
-            ret64(frame, n);
-        },
-        .__stdio_common_vsprintf => {
-            // (options, buffer, count, format, locale, va_list)
-            const dst = a2;
-            const cap: u64 = a3;
-            var fb: [1024]u8 = undefined;
-            const fmtv = uaccess.readCStr(a4, &fb) orelse return ret64(frame, @bitCast(@as(i64, -1)));
-            var it = VaListIter.init(stackArg(frame, 5)) orelse return ret64(frame, @bitCast(@as(i64, -1)));
-            var out: [4096]u8 = undefined;
-            const n = cFormat(&out, fmtv, &it);
-            const copy = @min(n, cap -| 1);
-            _ = uaccess.writeBytes(dst, out[0..copy]);
-            _ = uaccess.writeU8(dst + copy, 0);
-            ret64(frame, n);
         },
 
         // ---- time: monotonic since boot mapped onto a 2026 epoch ------------
@@ -1610,6 +1515,136 @@ pub fn dispatch(frame: *isr.InterruptFrame) void {
             }
             ret64(frame, 0);
         },
+    }
+}
+
+noinline fn dispatchStrings(frame: *isr.InterruptFrame, f: Func) void {
+    const a1 = frame.rcx;
+    const a2 = frame.rdx;
+    const a3 = frame.r8;
+
+    switch (f) {
+        .strlen => {
+            const buf = thunk_scratch[0..][0..4096];
+            const s = uaccess.readCStr(a1, buf) orelse return ret64(frame, 0);
+            ret64(frame, s.len);
+        },
+        .strcpy, .strcat => {
+            const src_buf = thunk_scratch[0..][0..4096];
+            const dst_buf = thunk_scratch[4096..][0..4096];
+            const src = uaccess.readCStr(a2, src_buf) orelse return ret64(frame, a1);
+            var dst_len: usize = 0;
+            if (f == .strcat) {
+                const cur = uaccess.readCStr(a1, dst_buf) orelse return ret64(frame, a1);
+                dst_len = cur.len;
+            }
+            _ = uaccess.writeBytes(a1 + dst_len, src);
+            _ = uaccess.writeU8(a1 + dst_len + src.len, 0);
+            ret64(frame, a1);
+        },
+        .strcmp, .strncmp => {
+            const b1 = thunk_scratch[0..][0..1024];
+            const b2 = thunk_scratch[1024..][0..1024];
+            const s1 = uaccess.readCStr(a1, b1) orelse return ret64(frame, 0);
+            const s2 = uaccess.readCStr(a2, b2) orelse return ret64(frame, 0);
+            const max: usize = if (f == .strncmp) @intCast(@min(a3, s1.len + 1)) else s1.len + 1;
+            var i: usize = 0;
+            while (i < max) : (i += 1) {
+                const c1: u8 = if (i < s1.len) s1[i] else 0;
+                const c2: u8 = if (i < s2.len) s2[i] else 0;
+                if (c1 != c2) return ret64(frame, if (c1 < c2) @as(u64, @bitCast(@as(i64, -1))) else 1);
+                if (c1 == 0) break;
+            }
+            ret64(frame, 0);
+        },
+        .strchr, .strrchr => {
+            const buf = thunk_scratch[0..][0..4096];
+            const s = uaccess.readCStr(a1, buf) orelse return ret64(frame, 0);
+            const needle: u8 = @truncate(a2);
+            if (needle == 0) return ret64(frame, a1 + s.len);
+            if (f == .strchr) {
+                for (s, 0..) |ch, i| {
+                    if (ch == needle) return ret64(frame, a1 + i);
+                }
+            } else {
+                var i: usize = s.len;
+                while (i > 0) : (i -= 1) {
+                    if (s[i - 1] == needle) return ret64(frame, a1 + i - 1);
+                }
+            }
+            ret64(frame, 0);
+        },
+        .strstr => {
+            const b1 = thunk_scratch[0..][0..4096];
+            const b2 = thunk_scratch[4096..][0..1024];
+            const hay = uaccess.readCStr(a1, b1) orelse return ret64(frame, 0);
+            const needle = uaccess.readCStr(a2, b2) orelse return ret64(frame, 0);
+            if (std.mem.indexOf(u8, hay, needle)) |pos| return ret64(frame, a1 + pos);
+            ret64(frame, 0);
+        },
+        else => unreachable,
+    }
+}
+
+noinline fn dispatchFormat(frame: *isr.InterruptFrame, t: *task.Task, f: Func) void {
+    const a1 = frame.rcx;
+    const a2 = frame.rdx;
+    const a3 = frame.r8;
+    const a4 = frame.r9;
+
+    switch (f) {
+        .printf => {
+            const buf = thunk_scratch[0..][0..4096];
+            const fb = thunk_scratch[4096..][0..1024];
+            const fmt = uaccess.readCStr(a1, fb) orelse return ret64(frame, @as(u64, @bitCast(@as(i64, -1))));
+            var iter = ArgIter{ .frame = frame, .next = 1 };
+            const n = cFormat(buf, fmt, &iter);
+            _ = fdtable.write(t, fdtable.STDOUT, buf[0..n]);
+            ret64(frame, n);
+        },
+        .sprintf, ._snprintf, .snprintf => {
+            const dst = a1;
+            const cap: u64 = if (f == .sprintf) 4096 else a2;
+            const fb = thunk_scratch[0..][0..1024];
+            const fmt = uaccess.readCStr(if (f == .sprintf) a2 else a3, fb) orelse return ret64(frame, 0);
+            const out = thunk_scratch[1024..][0..4096];
+            var iter = ArgIter{
+                .frame = frame,
+                .next = if (f == .sprintf) 2 else 3,
+            };
+            const n = cFormat(out, fmt, &iter);
+            const copy = @min(n, @min(cap -| 1, out.len));
+            _ = uaccess.writeBytes(dst, out[0..copy]);
+            _ = uaccess.writeU8(dst + copy, 0);
+            ret64(frame, n);
+        },
+
+        .__stdio_common_vfprintf => {
+            // (options, stream, format, locale, va_list)
+            const fb = thunk_scratch[0..][0..1024];
+            const fmtv = uaccess.readCStr(a3, fb) orelse return ret64(frame, @bitCast(@as(i64, -1)));
+            var it = VaListIter.init(stackArg(frame, 4)) orelse return ret64(frame, @bitCast(@as(i64, -1)));
+            const out = thunk_scratch[1024..][0..4096];
+            const n = cFormat(out, fmtv, &it);
+            const fd = streamToFd(a2) orelse fdtable.STDOUT;
+            _ = fdtable.write(t, fd, out[0..n]);
+            ret64(frame, n);
+        },
+        .__stdio_common_vsprintf => {
+            // (options, buffer, count, format, locale, va_list)
+            const dst = a2;
+            const cap: u64 = a3;
+            const fb = thunk_scratch[0..][0..1024];
+            const fmtv = uaccess.readCStr(a4, fb) orelse return ret64(frame, @bitCast(@as(i64, -1)));
+            var it = VaListIter.init(stackArg(frame, 5)) orelse return ret64(frame, @bitCast(@as(i64, -1)));
+            const out = thunk_scratch[1024..][0..4096];
+            const n = cFormat(out, fmtv, &it);
+            const copy = @min(n, cap -| 1);
+            _ = uaccess.writeBytes(dst, out[0..copy]);
+            _ = uaccess.writeU8(dst + copy, 0);
+            ret64(frame, n);
+        },
+        else => unreachable,
     }
 }
 

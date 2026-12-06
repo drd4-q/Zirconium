@@ -78,6 +78,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
         }),
+        .use_llvm = true, // Assemble the ring-3 FXSAVE64/SSE probe in Debug as well.
     });
     user_exe.entry = .{ .symbol_name = "_start" };
     user_exe.image_base = 0x2000000;
@@ -91,6 +92,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
         }),
+        .use_llvm = true, // Assemble the ring-3 FXSAVE64/SSE probe in Debug as well.
     });
     user2_exe.entry = .{ .symbol_name = "_start" };
     user2_exe.image_base = 0x2000000;

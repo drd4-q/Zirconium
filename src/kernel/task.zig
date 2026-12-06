@@ -1,4 +1,14 @@
 const vfs = @import("../fs/vfs.zig");
+const FpuState = @import("../arch/isr.zig").FpuState;
+
+pub const initial_fpu_state: FpuState = blk: {
+    var state: FpuState = @splat(0);
+    state[0] = 0x7f; // FCW = 0x037f
+    state[1] = 0x03;
+    state[24] = 0x80; // MXCSR = 0x1f80
+    state[25] = 0x1f;
+    break :blk state;
+};
 
 pub const TaskState = enum {
     ready,
@@ -94,6 +104,7 @@ pub const Task = struct {
     user_stack_pages: usize = 0,
     entry_point: u64 = 0,
     saved_state: SavedState = .{},
+    fpu_state: FpuState align(16) = initial_fpu_state,
     time_slice: u64 = 0,
     address_space: ?@import("address_space.zig").AddressSpace = null,
     parent_id: i32 = -1,

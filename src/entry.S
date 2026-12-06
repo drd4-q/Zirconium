@@ -161,7 +161,7 @@ _start:
     wrmsr
 
     movl %cr0, %eax
-    andl $0xFFFFFFFB, %eax
+    andl $~((1 << 2) | (1 << 3)), %eax // EM=0, TS=0 for eager FPU saves
     orl $((1 << 1) | (1 << 31) | (1 << 0)), %eax
     movl %eax, %cr0
 

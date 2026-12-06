@@ -339,27 +339,9 @@ fn nativeDispatch(frame: *isr_mod.InterruptFrame) void {
             child.user_stack_phys = child_stack_phys;
             child.parent_id = @intCast(parent.id);
 
-            // Copy parent register state
+            // Inherit the live register state at entry to fork.
+            scheduler.saveFrameToState(frame, child);
             child.saved_state.rax = 0; // child gets 0
-            child.saved_state.rbx = frame.rbx;
-            child.saved_state.rcx = frame.rcx;
-            child.saved_state.rdx = frame.rdx;
-            child.saved_state.rsi = frame.rsi;
-            child.saved_state.rdi = frame.rdi;
-            child.saved_state.rbp = frame.rbp;
-            child.saved_state.r8 = frame.r8;
-            child.saved_state.r9 = frame.r9;
-            child.saved_state.r10 = frame.r10;
-            child.saved_state.r11 = frame.r11;
-            child.saved_state.r12 = frame.r12;
-            child.saved_state.r13 = frame.r13;
-            child.saved_state.r14 = frame.r14;
-            child.saved_state.r15 = frame.r15;
-            child.saved_state.rip = frame.rip;
-            child.saved_state.rsp = frame.rsp;
-            child.saved_state.rflags = frame.rflags;
-            child.saved_state.cs = frame.cs;
-            child.saved_state.ss = frame.ss;
 
             scheduler.task_count += 1;
 
@@ -447,6 +429,8 @@ fn nativeDispatch(frame: *isr_mod.InterruptFrame) void {
             frame.ss = t.saved_state.ss;
             frame.rflags = t.saved_state.rflags;
             frame.rax = 0;
+            t.fpu_state = task.initial_fpu_state;
+            frame.fpuState().* = t.fpu_state;
 
             if (t.personality == .linux and t.fs_base != 0) {
                 @import("../arch/msr.zig").setFsBase(t.fs_base);
