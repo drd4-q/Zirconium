@@ -124,6 +124,7 @@ multi-controller USB, and — when `disk.img` exists — one with
 | `tools/test_hid_report.zig` | Host-side test of the HID report descriptor parser, using QEMU's keyboard/tablet descriptors and a numbered receiver descriptor. |
 | `tools/test_fat32_format.py` | Formats a whole disk and an MBR partition in QEMU, checks directory/LFN operations, then verifies each volume with `fsck.fat -n` and `mcopy`. Run against a production ISO. |
 | `tools/test_fat32_log.py` | Boots a FAT32 image and checks mount, `KERNEL.LOG`, nested dirs, multi-cluster append/copy. |
+| `tools/test_boot_modules.py` | Compares module sizes and SHA-256 from guest serial with host files. Accepts production ISOs built from the same kernel and optional OVMF firmware. |
 | `tools/test_gpt.py` | Replaces a partition table in QEMU, checks live rediscovery and verifies the image with `sgdisk -v`. Run against a production ISO. |
 | `tools/test_disk_safety.py` | Boots `kernel.iso` with temporary disks, checks `lsblk`, confirmation and mount refusal, compares SHA-256 hashes, and injects write/cache-flush errors. The optional `--case timeout` requires QEMU blkdebug with `delay-ns` support. |
 | `tools/create_guest_disk.py` | Builds the sample guest kernels and copies them into `disk.img` under `/vms/`. |
@@ -198,6 +199,10 @@ the framebuffer still arrives in mbi bit 12. Only the thing that loads the kerne
     and for a USB stick (config at the root of the FAT partition). **`odd():` does not work
     on the ISO** — it resolves to the whole optical volume, and the lookup fails; use
     `odd(1:):` if you must address the disc by number.
+  - Each entry uses `module_path` and `module_string` to pass `boot/kernel.bin` and
+    `EFI/BOOT/BOOTX64.EFI` to the kernel. PMM initialization reserves the descriptor,
+    string and payload pages before allocation. The shell startup logs the retained
+    payload sizes and SHA-256 digests with `[MODULE]` prefixes.
   - `resolution: 1024x768x32` — the mode Limine sets up. It picks another one
     automatically if this is unavailable, so the old GRUB "the payload chain must not
     contain `text`" trap simply does not exist any more.
@@ -216,8 +221,8 @@ the framebuffer still arrives in mbi bit 12. Only the thing that loads the kerne
   patch a freshly built kernel into an existing ISO *in place* (much faster than rebuilding)
   and they look the file up by that name; renaming it to `kernel.elf` silently breaks the
   patcher and every harness then boots a stale kernel.
-- **`limine/`** holds the three vendored bootloader binaries (`limine-bios-cd.bin`,
-  `limine-uefi-cd.bin`, `limine-bios.sys`) with their checksums and origin — see
+- **`limine/`** holds four vendored bootloader binaries (`limine-bios-cd.bin`,
+  `limine-uefi-cd.bin`, `limine-bios.sys` and `BOOTX64.EFI`) with their checksums and origin. See
   `limine/README.md`. They are committed so building an ISO never needs the network.
 - **`tools/mkiso.py`** builds the BIOS+UEFI hybrid ISO (El Torito boots the BIOS image and
   the UEFI image; `xorriso` does the work — it is required, `grub-mkrescue` is not).
@@ -226,11 +231,11 @@ the framebuffer still arrives in mbi bit 12. Only the thing that loads the kerne
   `timeout: no`, so the Limine menu stays up and its output goes to COM1. Use it when the
   boot stops at the menu or when you need to see the modes Limine offers.
 - **A USB stick** is prepared by `create_usb.sh`: a FAT partition holding `limine.conf`,
-  `limine-bios.sys` and the kernel, then `limine bios-install` writes the stage-1 boot
-  code. That needs the `limine`, `mkfs.vfat` and `mcopy` tools. A Ventoy stick needs
+  `limine-bios.sys`, `boot/kernel.bin` and `EFI/BOOT/BOOTX64.EFI`, then `limine bios-install`
+  writes the stage-1 boot code. That needs the `limine`, `mkfs.vfat` and mtools. A Ventoy stick needs
   none of it — copy `kernel.iso` onto it.
 - **The ISO is BIOS+UEFI hybrid**, so one image boots real hardware either way. The BIOS
-  path is the one exercised by QEMU in the harnesses.
+  path is the default in the QEMU harnesses. The module test also accepts OVMF for UEFI.
 
 ## Boot time
 

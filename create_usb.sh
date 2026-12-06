@@ -48,12 +48,12 @@ if [ ! -b "$TARGET_DEV" ]; then
     exit 1
 fi
 
-for tool in limine mkfs.vfat mcopy; do
+for tool in limine mkfs.vfat mcopy mmd; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "Error: $tool not found."
         echo "  limine      - the Limine bootloader tools (bios-install)"
         echo "  mkfs.vfat   - dosfstools"
-        echo "  mcopy       - mtools"
+        echo "  mcopy/mmd   - mtools"
         echo "Install them, or use a Ventoy stick and just copy kernel.iso onto it."
         exit 1
     fi
@@ -81,7 +81,9 @@ if [[ $REPLY =~ ^[Yy]$ ]]; then
     # Limine reads its config from the root of the boot volume.
     mcopy -i "$PART" limine.conf ::
     mcopy -i "$PART" limine/limine-bios.sys ::
-    mcopy -i "$PART" zig-out/bin/kernel ::kernel.bin
+    mmd -i "$PART" ::/boot ::/EFI ::/EFI/BOOT
+    mcopy -i "$PART" zig-out/bin/kernel ::/boot/kernel.bin
+    mcopy -i "$PART" limine/BOOTX64.EFI ::/EFI/BOOT/BOOTX64.EFI
 
     echo "Installing the Limine boot code..."
     limine bios-install "$TARGET_DEV"

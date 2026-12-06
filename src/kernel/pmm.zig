@@ -1,5 +1,6 @@
 const serial = @import("../system/serial.zig");
 const system_init = @import("../system/init.zig");
+const boot_modules = @import("boot_modules.zig");
 
 pub const PAGE_SIZE: usize = 4096;
 pub const MAX_MEMORY: usize = 64 * 1024 * 1024 * 1024; // 64 GB supported physical memory
@@ -28,6 +29,19 @@ fn markPageFree(page: usize) void {
         if (bitmap[byte_idx] & (@as(u8, 1) << bit_idx) != 0) {
             bitmap[byte_idx] &= ~(@as(u8, 1) << bit_idx);
             free_pages += 1;
+        }
+    }
+}
+
+fn reserveRange(start: usize, end: usize) void {
+    if (start >= end or start >= MAX_MEMORY) return;
+    var page = start / PAGE_SIZE;
+    const end_page = (@min(end, MAX_MEMORY) + PAGE_SIZE - 1) / PAGE_SIZE;
+    while (page < end_page) : (page += 1) {
+        const bit = @as(u8, 1) << @as(u3, @intCast(page % 8));
+        if (bitmap[page / 8] & bit == 0) {
+            bitmap[page / 8] |= bit;
+            free_pages -= 1;
         }
     }
 }
@@ -125,6 +139,11 @@ pub fn init(kernel_start: usize, kernel_end: usize) void {
         }
         total_pages = end_page;
     }
+
+    // Mark the boot modules used after applying either RAM map or fallback.
+    // The boot sequence has not allocated any physical pages yet.
+    boot_modules.init(@intCast(mbi_raw), reserveRange) catch
+        @import("../system/panic.zig").kernelPanic("Invalid Multiboot module list");
 
     // Protect framebuffer physical memory if present in physical RAM range
     const fb_mod = @import("../system/framebuffer.zig");

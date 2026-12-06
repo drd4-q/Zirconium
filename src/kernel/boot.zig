@@ -347,6 +347,8 @@ fn stageScheduler() void {
 }
 
 fn stageShell() void {
+    // Read the retained bytes after the other stages have used the PMM.
+    @import("boot_modules.zig").report();
     vga.write("[BOOT] Launching Shell...\n");
     serial.serialWrite("[BOOT] Launching Shell\n");
     // The shell never returns.

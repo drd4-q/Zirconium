@@ -11,7 +11,8 @@ The ISO is a BIOS+UEFI hybrid:
   * UEFI  - El Torito boots `limine-uefi-cd.bin` (a FAT image holding the EFI
             application).
 
-`limine.conf` sits at the ISO root, and the kernel at `boot/kernel.bin`.
+`limine.conf` sits at the ISO root. It loads `boot/kernel.bin` as the kernel
+and passes that file and `EFI/BOOT/BOOTX64.EFI` as Multiboot modules.
 The name `kernel.bin` matters: the test harnesses patch a freshly built
 kernel into an existing ISO in place, and they look the file up by that name.
 
@@ -37,6 +38,7 @@ LIMINE_DIR = os.path.join(REPO_ROOT, "limine")
 BIOS_CD = "limine-bios-cd.bin"
 UEFI_CD = "limine-uefi-cd.bin"
 BIOS_SYS = "limine-bios.sys"
+UEFI_APP = "BOOTX64.EFI"
 
 
 def find_xorriso() -> str | None:
@@ -51,22 +53,20 @@ def stage_iso(stage: str, kernel: str, config: str) -> None:
     """Lay out the ISO tree: the config at the root, the kernel under /boot."""
     boot = os.path.join(stage, "boot")
     os.makedirs(boot, exist_ok=True)
-    # The EFI directory is empty but must exist: xorriso warns (and the
-    # Windows USB-stick recipe it mentions relies on it) when the ISO has EFI
-    # boot equipment but no /EFI/BOOT directory.
-    os.makedirs(os.path.join(stage, "EFI", "BOOT"), exist_ok=True)
+    efi = os.path.join(stage, "EFI", "BOOT")
+    os.makedirs(efi, exist_ok=True)
 
     shutil.copy2(kernel, os.path.join(boot, "kernel.bin"))
     shutil.copy2(config, os.path.join(stage, "limine.conf"))
 
-    for name in (BIOS_CD, UEFI_CD, BIOS_SYS):
+    for name, destination in ((BIOS_CD, boot), (UEFI_CD, boot), (BIOS_SYS, boot), (UEFI_APP, efi)):
         src = os.path.join(LIMINE_DIR, name)
         if not os.path.exists(src):
             raise SystemExit(
                 f"missing {name} in {LIMINE_DIR}\n"
                 f"see limine/README.md for where these come from"
             )
-        shutil.copy2(src, os.path.join(boot, name))
+        shutil.copy2(src, os.path.join(destination, name))
 
 
 def build_iso(stage: str, output: str) -> None:

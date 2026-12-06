@@ -174,6 +174,7 @@ if [[ "$MAKE_ISO" == "true" ]]; then
     # harnesses patch a freshly built kernel into an existing ISO in place, and
     # they look the file up by that name.
     install -m 0644 "$KERNEL_BIN" "$STAGE_DIR/boot/kernel.bin"
+    install -m 0644 "$SCRIPT_DIR/limine/BOOTX64.EFI" "$STAGE_DIR/EFI/BOOT/"
 
     # The Limine stage 2 (BIOS) and the two El Torito boot images.
     install -m 0644 "$SCRIPT_DIR/limine/limine-bios-cd.bin" "$STAGE_DIR/boot/"

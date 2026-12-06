@@ -94,6 +94,7 @@
 
 ### Memory management
 - [x] Physical page allocator (PMM bitmap, 4KB pages)
+- [x] Reserve Multiboot module payloads, descriptor and string pages before PMM allocations. Verify the retained kernel and EFI payloads against the host with SHA-256.
 - [x] Virtual memory manager (VMM, page tables, mapPage/unmapPage)
 - [x] Kernel heap allocator (kmalloc/kfree/krealloc, free-list with coalescing)
 - [x] User-space heap allocator (malloc/free via SYS_BRK=12; user-side free-list allocator in `src/user/heap.zig`)
