@@ -24,7 +24,7 @@
 - GDB remote debugging stub (`./run.sh --gdb` → `-s -S`, localhost:1234)
 - User-space heap allocator (malloc/free in ring 3 via `SYS_BRK`, free-list allocator in `src/user/heap.zig`)
 - Foreign binaries (`kernel/binfmt.zig` personalities): static Linux ELF64 enters via the `syscall` instruction (Linux syscall numbers incl. getdents64/chdir/getcwd/sysinfo/fcntl-dup); Win32 PE32+ runs through INT 0x81 thunks (console I/O, files on VFS, heap, env, cmdline, fake TEB via GS_BASE, UCRT subset: startup no-ops, __p__* globals block, stdio over pseudo-FILE*, printf engine incl. `__stdio_common_vfprintf/vsprintf`, WinSock 2 basics). Busybox, uutils coreutils (as `ls`/`cu`), jq.exe/curl.exe load and run; real-app matrix lives in TODO below
-- In-kernel FAT16 formatter: blank/unformatted disks are formatted and mounted automatically at boot; `mkfs` reformats on demand, `df` shows usage
+- In-kernel FAT16 formatter: `lsblk` lists disks and partitions. `mkfs <device>` formats the selected unmounted extent after confirmation and flushes its write cache. `df` shows FAT16 usage.
 - Serial console input: COM1 RX polling drives the shell and program stdin — headless automation via `tools/boot_watch.py <sec> disk cmd:"..."` (QMP screendump → `screen.ppm`, serial → `ser_capture.log`)
 - procfs-lite seeding at boot: /etc/os-release, /etc/hostname, /proc/{cpuinfo,meminfo,uptime,loadavg,version}, /sys/class/dmi/id/* from live kernel state; uname reports "Zirconium"
 - Kernel heap kalloc fixed: free list is address-sorted and mergeBlocks verifies physical adjacency (previously LIFO inserts + blind merges produced fake huge blocks that corrupted large file buffers)
@@ -73,7 +73,8 @@
 - [x] FAT16 filesystem (auto-mounts virtio-blk at /mnt/disk)
 - [x] VFS path resolution (relative paths, CWD, makeRelPath)
 - [x] cd/ls fix for /etc, /dev, /tmp
-- [x] In-kernel FAT16 formatter (`fat16.format()`) — blank disks auto-format+mount at boot; `mkfs` command reformats on demand
+- [x] Format an explicitly selected FAT16 device or partition with `mkfs`. Check overlapping mounts and report I/O errors to the caller.
+- [x] Flush write caches through AHCI, transitional virtio-blk and USB mass storage. Test image selection and injected I/O errors in QEMU.
 - [x] `cp` file copy and `hexdump` viewer; `df` disk usage via FAT free-cluster scan
 - [ ] FAT16 long file names (LFN)
 - [ ] File append mode + O_APPEND semantics

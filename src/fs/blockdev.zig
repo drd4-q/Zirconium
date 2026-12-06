@@ -6,20 +6,27 @@ pub const BlockDevice = struct {
     readFn: *const fn (self: *BlockDevice, sector: u64, buf: []u8) bool,
     writeFn: *const fn (self: *BlockDevice, sector: u64, buf: []const u8) bool,
     totalSectorsFn: *const fn (self: *BlockDevice) u64,
+    flushFn: *const fn (self: *BlockDevice) bool,
     name: [32]u8,
     sector_size: usize = SECTOR_SIZE,
+    read_only: bool = false,
+    registration: u64 = 0,
     // A mounted filesystem can retain this pointer after device removal.
     retained: bool = false,
 };
 
-pub var devices: [8]*BlockDevice = undefined;
+pub const MAX_DEVICES = 8;
+pub var devices: [MAX_DEVICES]*BlockDevice = undefined;
 pub var device_count: usize = 0;
+var next_registration: u64 = 0;
 
-pub fn register(dev: *BlockDevice) void {
-    if (device_count < 8) {
-        devices[device_count] = dev;
-        device_count += 1;
-    }
+pub fn register(dev: *BlockDevice) bool {
+    if (device_count == devices.len or findByName(name(dev)) != null) return false;
+    next_registration += 1;
+    dev.registration = next_registration;
+    devices[device_count] = dev;
+    device_count += 1;
+    return true;
 }
 
 pub fn unregister(dev: *BlockDevice) void {
@@ -36,11 +43,22 @@ pub fn getDevice(index: usize) ?*BlockDevice {
     return null;
 }
 
+pub fn name(dev: *const BlockDevice) []const u8 {
+    return std.mem.sliceTo(&dev.name, 0);
+}
+
+pub fn findByName(device_name: []const u8) ?*BlockDevice {
+    for (devices[0..device_count]) |dev| {
+        if (std.mem.eql(u8, name(dev), device_name)) return dev;
+    }
+    return null;
+}
+
 pub fn readSectors(dev: *BlockDevice, sector: u64, count: usize, buf: []u8) bool {
+    if (!validRange(dev, sector, count, buf.len)) return false;
     var i: usize = 0;
     while (i < count) : (i += 1) {
         const offset = i * dev.sector_size;
-        if (offset + dev.sector_size > buf.len) return false;
         if (!dev.readFn(dev, sector + @as(u64, @intCast(i)), buf[offset..][0..dev.sector_size])) {
             return false;
         }
@@ -49,15 +67,25 @@ pub fn readSectors(dev: *BlockDevice, sector: u64, count: usize, buf: []u8) bool
 }
 
 pub fn writeSectors(dev: *BlockDevice, sector: u64, count: usize, buf: []const u8) bool {
+    if (dev.read_only or !validRange(dev, sector, count, buf.len)) return false;
     var i: usize = 0;
     while (i < count) : (i += 1) {
         const offset = i * dev.sector_size;
-        if (offset + dev.sector_size > buf.len) return false;
         if (!dev.writeFn(dev, sector + @as(u64, @intCast(i)), buf[offset..][0..dev.sector_size])) {
             return false;
         }
     }
     return true;
+}
+
+fn validRange(dev: *BlockDevice, sector: u64, count: usize, buf_len: usize) bool {
+    const sectors = totalSectors(dev);
+    return dev.sector_size != 0 and count <= buf_len / dev.sector_size and
+        sector <= sectors and count <= sectors - sector;
+}
+
+pub fn flush(dev: *BlockDevice) bool {
+    return dev.flushFn(dev);
 }
 
 pub fn totalSectors(dev: *BlockDevice) u64 {

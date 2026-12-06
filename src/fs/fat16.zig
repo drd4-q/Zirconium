@@ -995,6 +995,8 @@ fn fat16Seek(fs: *vfs.FileSystem, handle: *vfs.FileHandle, offset: u64) bool {
 fn tryMount(dev: *blockdev.BlockDevice) bool {
     fat_dev = dev;
 
+    if (dev.sector_size != SECTOR_SIZE) return false;
+
     // Read boot sector
     var buf: [SECTOR_SIZE]u8 = undefined;
     if (!readSector(0, &buf)) {
@@ -1050,51 +1052,57 @@ fn tryMount(dev: *blockdev.BlockDevice) bool {
     return mountFs();
 }
 
-/// Forget the current mount so a following format() can register a fresh one.
-pub fn resetMountState() void {
-    file_count = 0;
-    fs_mounted = false;
+const FormatLayout = struct {
+    sectors_per_cluster: u8,
+    fat_size: u16,
+};
+
+const format_reserved = 1;
+const format_fats = 2;
+const format_root_entries = 512;
+const format_root_sectors = format_root_entries * 32 / SECTOR_SIZE;
+const format_label = "ZIRCONIUM  ";
+
+fn formatLayout(dev: *blockdev.BlockDevice) ?FormatLayout {
+    const sectors = blockdev.totalSectors(dev);
+    if (dev.sector_size != SECTOR_SIZE or sectors < 4096 or sectors > 524288) return null;
+    for ([_]u8{ 1, 2, 4, 8, 16, 32, 64 }) |spc| {
+        var fat_size: u16 = 1;
+        while (fat_size <= 256) : (fat_size += 1) {
+            const clusters = (sectors - format_reserved - format_root_sectors - @as(u64, fat_size) * format_fats) / spc;
+            if (clusters > 65524) break;
+            if (clusters < 4085) return null;
+            if (@as(u64, fat_size) * SECTOR_SIZE >= (clusters + 2) * 2) {
+                return .{ .sectors_per_cluster = spc, .fat_size = fat_size };
+            }
+        }
+    }
+    return null;
 }
 
-// ---------------------------------------------------------------------------
-// Formatting: build a blank FAT16 filesystem directly on the block device so
-// a raw disk image created by run.bat/test_prog becomes mountable with no
-// host-side mkfs tooling.
-// ---------------------------------------------------------------------------
+pub fn checkFormat(dev: *blockdev.BlockDevice) error{Mounted, ReadOnly, UnsupportedGeometry}!void {
+    const partition = @import("partition.zig");
+    if (partition.overlapsMount(dev)) return error.Mounted;
+    if (dev.read_only) return error.ReadOnly;
+    if (partition.getPartitionFromDev(dev)) |part| {
+        if (part.start_lba > std.math.maxInt(u32)) return error.UnsupportedGeometry;
+    }
+    if (formatLayout(dev) == null) return error.UnsupportedGeometry;
+}
 
-/// Format the registered block device as a fresh FAT16 volume and mount it.
-/// Destroys any previous contents.
-pub fn format() bool {
-    const dev = blockdev.getDevice(0) orelse {
-        serial.serialWrite("[FAT16] format: no block device\n");
-        return false;
-    };
+/// Write an empty FAT16 volume to the selected extent. Mounting is done at boot.
+pub fn format(dev: *blockdev.BlockDevice) error{Mounted, ReadOnly, UnsupportedGeometry, WriteFailed, FlushFailed}!void {
+    try checkFormat(dev);
+    const layout = formatLayout(dev) orelse return error.UnsupportedGeometry;
     const total_sectors = blockdev.totalSectors(dev);
-    // Practical FAT16 ceiling: 256 MiB (65524 clusters x 8-sector clusters).
-    // The driver reads the size via total_sectors_16 with a total_sectors_32
-    // fallback, so anything above 65535 sectors just uses the 32-bit field.
-    if (total_sectors < 4096 or total_sectors > 524288) {
-        serial.serialWrite("[FAT16] format: unsupported disk size (");
-        serial.serialWriteDec(total_sectors);
-        serial.serialWrite(" sectors, need 2MB..256MB)\n");
-        return false;
-    }
-
-    const reserved: u16 = 1;
-    const nfats: u8 = 2;
-    const root_entries: u16 = 512;
-    const root_dir_sectors = (@as(u64, root_entries) * 32 + SECTOR_SIZE - 1) / SECTOR_SIZE;
-    const spc: u8 = if (total_sectors < 16384) 1 else if (total_sectors < 131072) 4 else 8;
-
-    // Smallest FAT that covers every cluster of the remaining data area.
-    var fat_size: u16 = 1;
-    while (fat_size < 1024) : (fat_size += 1) {
-        const data_sectors = total_sectors - reserved - @as(u64, fat_size) * nfats - root_dir_sectors;
-        const clusters = data_sectors / spc;
-        if (clusters < 4085) break; // below this it would be a FAT12 volume
-        const fat_bytes = (clusters + 2) * 2;
-        if (@as(u64, fat_size) * SECTOR_SIZE >= fat_bytes) break;
-    }
+    const spc = layout.sectors_per_cluster;
+    const fat_size = layout.fat_size;
+    const reserved: u16 = format_reserved;
+    const nfats: u8 = format_fats;
+    const root_entries: u16 = format_root_entries;
+    const root_dir_sectors = format_root_sectors;
+    const partition = @import("partition.zig");
+    const extent = partition.getPartitionFromDev(dev);
 
     // Boot sector / BPB.
     var bs: [SECTOR_SIZE]u8 = @splat(0);
@@ -1129,15 +1137,7 @@ pub fn format() bool {
     bs[26] = 16; // heads (cosmetic)
     bs[38] = 0x29; // extended boot signature
     bs[39] = 0x01; // volume id
-    bs[43] = 'Z'; // 11-byte volume label "ZIRCONIUM"
-    bs[44] = 'I';
-    bs[45] = 'R';
-    bs[46] = 'C';
-    bs[47] = 'O';
-    bs[48] = 'N';
-    bs[49] = 'I';
-    bs[50] = 'U';
-    bs[51] = 'M';
+    @memcpy(bs[43..54], format_label);
     bs[54] = 'F';
     bs[55] = 'A';
     bs[56] = 'T';
@@ -1148,33 +1148,27 @@ pub fn format() bool {
     bs[61] = ' ';
     bs[510] = 0x55;
     bs[511] = 0xAA;
-    if (!blockdev.writeSectors(dev, 0, 1, &bs)) return false;
+    if (extent) |part| {
+        const hidden = std.math.cast(u32, part.start_lba) orelse return error.UnsupportedGeometry;
+        std.mem.writeInt(u32, bs[28..32], hidden, .little);
+    } else {
+        // Partition records may be stale as soon as metadata is overwritten.
+        _ = partition.disconnect(dev);
+    }
 
-    // Zero the FAT copies and the root directory in bulk.
     var zeros: [SECTOR_SIZE]u8 = @splat(0);
     const fat_sectors = reserved + @as(u64, fat_size) * nfats;
     var s: u64 = reserved;
     while (s < fat_sectors + root_dir_sectors) : (s += 1) {
-        if (!blockdev.writeSectors(dev, s, 1, &zeros)) {
-            serial.serialWrite("[FAT16] format: write failed\n");
-            return false;
-        }
+        const first_fat_sector = s < fat_sectors and (s - reserved) % fat_size == 0;
+        zeros[0..4].* = if (first_fat_sector) .{ 0xF8, 0xFF, 0xFF, 0xFF } else @splat(0);
+        if (!blockdev.writeSectors(dev, s, 1, &zeros)) return error.WriteFailed;
     }
-
-    // FAT[0]=media, FAT[1]=EOC in every copy; the rest stays zero.
-    var i: u8 = 0;
-    while (i < nfats) : (i += 1) {
-        const base = reserved + @as(u64, i) * fat_size;
-        zeros[0] = 0xF8;
-        zeros[1] = 0xFF;
-        zeros[2] = 0xFF;
-        zeros[3] = 0xFF;
-        if (!blockdev.writeSectors(dev, base, 1, &zeros)) return false;
-        zeros[0] = 0;
-        zeros[1] = 0;
-        zeros[2] = 0;
-        zeros[3] = 0;
-    }
+    @memcpy(zeros[0..11], format_label);
+    zeros[11] = 0x08; // Root directory volume-label entry.
+    if (!blockdev.writeSectors(dev, fat_sectors, 1, &zeros)) return error.WriteFailed;
+    if (!blockdev.writeSectors(dev, 0, 1, &bs)) return error.WriteFailed;
+    if (!blockdev.flush(dev)) return error.FlushFailed;
 
     serial.serialWrite("[FAT16] Formatted ");
     serial.serialWriteDec(@intCast(total_sectors / 2048)); // MiB
@@ -1184,7 +1178,6 @@ pub fn format() bool {
     serial.serialWriteDec(fat_size);
     serial.serialWrite(" sectors)\n");
 
-    return tryMount(dev);
 }
 
 /// Count free clusters by walking FAT#0 (one sector read per 256 entries).
@@ -1212,7 +1205,7 @@ pub fn countFreeClusters() usize {
 /// One-line volume summary for the df command.
 pub fn printInfo() void {
     if (!fs_mounted) {
-        vga.write("  /mnt/disk: not mounted (try 'mkfs')\n");
+        vga.write("  /mnt/disk: not mounted\n");
         return;
     }
     const dev = fat_dev orelse return;

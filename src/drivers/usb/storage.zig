@@ -129,16 +129,19 @@ fn botExecute(
     }
 
     // ─── Stage 2: Data Transport (Optional) ──────────────────────────────
+    var data_complete = true;
     if (data) |d| {
         if (d.len > 0) {
             if (is_in) {
                 const recvd = mod.usbBulkTransfer(dev, dev.ep_bulk_in, true, d);
+                data_complete = recvd != null and recvd.? == d.len;
                 if (recvd == null) {
                     _ = mod.usbClearHalt(dev, dev.ep_bulk_in, true);
                     dev.ep_bulk_in_toggle = 0;
                 }
             } else {
                 const sent = mod.usbBulkTransfer(dev, dev.ep_bulk_out, false, d);
+                data_complete = sent != null and sent.? == d.len;
                 if (sent == null) {
                     _ = mod.usbClearHalt(dev, dev.ep_bulk_out, false);
                     dev.ep_bulk_out_toggle = 0;
@@ -179,7 +182,9 @@ fn botExecute(
 
     // Status: 0 = Good / Passed, 1 = Failed, 2 = Phase Error
     if (csw.bCSWStatus == 0) {
-        return true;
+        // Discovery replies may be short. Sector I/O and cache synchronization
+        // must complete the entire transfer before being reported successful.
+        return if (is_in and cdb[0] != types.SCSI_READ_10) true else data_complete and csw.dCSWDataResidue == 0;
     } else if (csw.bCSWStatus == 1) {
         return false;
     } else {
@@ -302,6 +307,7 @@ pub fn scsiRead10(sdev: *UsbStorageDrive, lba: u64, count: u16, buf: []u8) bool 
 /// SCSI WRITE (10) (0x2A) - Write sectors to disk
 pub fn scsiWrite10(sdev: *UsbStorageDrive, lba: u64, count: u16, buf: []const u8) bool {
     if (count == 0) return true;
+    if (lba > 0xffffffff or lba >= sdev.total_sectors or count > sdev.total_sectors - lba) return false;
     const needed = @as(usize, count) * sdev.sector_size;
     if (buf.len < needed) return false;
 
@@ -348,6 +354,12 @@ fn blockWriteWrapper(dev: *blockdev.BlockDevice, sector: u64, buf: []const u8) b
 fn blockTotalSectorsWrapper(dev: *blockdev.BlockDevice) u64 {
     const sdev = getDriveFromBlockDev(dev) orelse return 0;
     return sdev.total_sectors;
+}
+
+fn blockFlushWrapper(dev: *blockdev.BlockDevice) bool {
+    const sdev = getDriveFromBlockDev(dev) orelse return false;
+    const synchronize_cache_10 = [_]u8{ 0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    return botExecute(sdev, &synchronize_cache_10, false, null);
 }
 
 // ─── Driver Lifecycle & Registration ────────────────────────────────────────
@@ -415,11 +427,12 @@ pub fn initDrive(dev: *device.UsbDevice) bool {
         .readFn = blockReadWrapper,
         .writeFn = blockWriteWrapper,
         .totalSectorsFn = blockTotalSectorsWrapper,
+        .flushFn = blockFlushWrapper,
         .name = name_buf,
         .sector_size = sdev.sector_size,
     };
 
-    blockdev.register(&sdev.block_dev);
+    if (!blockdev.register(&sdev.block_dev)) return false;
     sdev.initialized = true;
     if (index == storage_drive_count) storage_drive_count += 1;
 

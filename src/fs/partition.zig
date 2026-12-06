@@ -52,12 +52,31 @@ fn totalPartSectors(dev: *blockdev.BlockDevice) u64 {
     return p.sector_count;
 }
 
-fn getPartitionFromDev(dev: *blockdev.BlockDevice) ?*Partition {
+fn flushPartition(dev: *blockdev.BlockDevice) bool {
+    const p = getPartitionFromDev(dev) orelse return false;
+    return blockdev.flush(p.parent_dev);
+}
+
+pub fn getPartitionFromDev(dev: *blockdev.BlockDevice) ?*Partition {
     var i: usize = 0;
     while (i < partition_count) : (i += 1) {
         if (partitions[i].online and &partitions[i].block_dev == dev) return &partitions[i];
     }
     return null;
+}
+
+/// A mounted device blocks writes to every overlapping disk extent.
+pub fn overlapsMount(dev: *blockdev.BlockDevice) bool {
+    const target = getPartitionFromDev(dev);
+    const disk = if (target) |p| p.parent_dev else dev;
+    if (disk.retained or dev.retained) return true;
+    for (partitions[0..partition_count]) |*p| {
+        if (!p.online or p.parent_dev != disk or !p.block_dev.retained) continue;
+        const extent = target orelse return true;
+        if (extent.start_lba < p.start_lba + p.sector_count and
+            p.start_lba < extent.start_lba + extent.sector_count) return true;
+    }
+    return false;
 }
 
 fn registerPartition(parent: *blockdev.BlockDevice, start_lba: u64, count: u64, part_num: usize) void {
@@ -85,17 +104,22 @@ fn registerPartition(parent: *blockdev.BlockDevice, start_lba: u64, count: u64, 
     const p_len = @min(parent_name_len, 28);
     @memcpy(p.block_dev.name[0..p_len], parent.name[0..p_len]);
     p.block_dev.name[p_len] = 'p';
-    p.block_dev.name[p_len + 1] = @intCast('1' + part_num);
-    p.block_dev.sector_size = 512;
+    const suffix = std.fmt.bufPrint(p.block_dev.name[p_len + 1 ..], "{d}", .{part_num + 1}) catch unreachable;
+    p.block_dev.sector_size = parent.sector_size;
+    p.block_dev.read_only = parent.read_only;
     p.block_dev.retained = false;
     p.block_dev.readFn = readPartSector;
     p.block_dev.writeFn = writePartSector;
     p.block_dev.totalSectorsFn = totalPartSectors;
+    p.block_dev.flushFn = flushPartition;
 
-    blockdev.register(&p.block_dev);
+    if (!blockdev.register(&p.block_dev)) {
+        p.online = false;
+        return;
+    }
 
     port.serialWrite("[PART] Registered partition ");
-    port.serialWrite(p.block_dev.name[0 .. p_len + 2]);
+    port.serialWrite(p.block_dev.name[0 .. p_len + 1 + suffix.len]);
     port.serialWrite(" (LBA ");
     port.serialWriteDec(start_lba);
     port.serialWrite("..");
@@ -131,6 +155,7 @@ pub fn scanAll() void {
 }
 
 pub fn scanDevice(dev: *blockdev.BlockDevice) void {
+    if (dev.sector_size != sector_buf.len) return;
     // Read MBR sector 0
     if (!dev.readFn(dev, 0, &sector_buf)) {
         return;
@@ -186,7 +211,7 @@ fn scanGpt(dev: *blockdev.BlockDevice) void {
     const entry_lba = readU64(&sector_buf, 72);
     const num_entries = @min(readU32(&sector_buf, 80), 128);
     const entry_size = readU32(&sector_buf, 84);
-    if (entry_size == 0 or entry_size > 512) return;
+    if (entry_size < 128 or entry_size > 512 or 512 % entry_size != 0) return;
 
     var cur_entry: usize = 0;
     var cur_sector = entry_lba;
@@ -205,7 +230,7 @@ fn scanGpt(dev: *blockdev.BlockDevice) void {
             const start_lba = readU64(&sector_buf, off + 32);
             const end_lba = readU64(&sector_buf, off + 40);
 
-            if (guid_sum > 0 and end_lba >= start_lba) {
+            if (guid_sum > 0 and start_lba > 0 and end_lba >= start_lba and end_lba < blockdev.totalSectors(dev)) {
                 const count = end_lba - start_lba + 1;
                 registerPartition(dev, start_lba, count, cur_entry);
             }

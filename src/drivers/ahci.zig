@@ -42,10 +42,13 @@ const PORT_BUSY_LIMIT: u32 = 100_000;
 const SATA_SIG_ATA: u32 = 0x00000101;
 const ATA_DEV_BUSY: u8 = 0x80;
 const ATA_DEV_DRQ: u8 = 0x08;
+const ATA_DEV_ERR: u8 = 0x01;
+const ATA_DEV_FAULT: u8 = 0x20;
 
 const ATA_CMD_READ_DMA_EXT: u8 = 0x25;
 const ATA_CMD_WRITE_DMA_EXT: u8 = 0x35;
 const ATA_CMD_IDENTIFY: u8 = 0xEC;
+const ATA_CMD_FLUSH_CACHE_EXT: u8 = 0xEA;
 
 const FIS_TYPE_REG_H2D: u8 = 0x27;
 
@@ -75,13 +78,17 @@ const HbaCmdTable = extern struct {
     acmd: [16]u8,
     reserved: [48]u8,
     prdt_entry: [1]HbaPrdtEntry,
+    padding: [112]u8, // 256-byte stride keeps every command table 128-byte aligned.
 };
 
 var cmd_headers: [MAX_AHCI_PORTS][32]HbaCmdHeader align(1024) = undefined;
 var received_fis: [MAX_AHCI_PORTS][256]u8 align(256) = undefined;
 var cmd_tables: [MAX_AHCI_PORTS]HbaCmdTable align(128) = undefined;
 
-var dma_buffer: [8192]u8 align(4096) = undefined;
+var dma_buffers: [MAX_AHCI_PORTS][512]u8 align(4096) = undefined;
+var slot_count: usize = 0;
+var failed: [MAX_AHCI_PORTS]bool = @splat(false);
+const tsc = @import("../arch/tsc.zig");
 
 pub const AhciDrive = struct {
     port_no: u32,
@@ -245,6 +252,7 @@ pub fn init() bool {
 }
 
 fn probePort(port_no: u32) void {
+    if (slot_count == MAX_AHCI_PORTS or blockdev.device_count == blockdev.MAX_DEVICES) return;
     const ssts = portRead(port_no, PORT_SSTS);
     const ipm = (ssts >> 8) & 0x0F;
     const det = ssts & 0x0F;
@@ -262,15 +270,17 @@ fn probePort(port_no: u32) void {
     port.serialWriteDec(port_no);
     port.serialWrite(": SATA drive detected, initializing...\n");
 
+    const slot = slot_count;
+    slot_count += 1;
     stopPort(port_no);
 
-    const clb_phys = @intFromPtr(&cmd_headers[drive_count]);
-    const fb_phys = @intFromPtr(&received_fis[drive_count]);
-    const ctba_phys = @intFromPtr(&cmd_tables[drive_count]);
+    const clb_phys = @intFromPtr(&cmd_headers[slot]);
+    const fb_phys = @intFromPtr(&received_fis[slot]);
+    const ctba_phys = @intFromPtr(&cmd_tables[slot]);
 
-    @memset(@as([*]u8, @ptrCast(&cmd_headers[drive_count]))[0..@sizeOf(@TypeOf(cmd_headers[0]))], 0);
-    @memset(@as([*]u8, @ptrCast(&received_fis[drive_count]))[0..256], 0);
-    @memset(@as([*]u8, @ptrCast(&cmd_tables[drive_count]))[0..@sizeOf(HbaCmdTable)], 0);
+    @memset(@as([*]u8, @ptrCast(&cmd_headers[slot]))[0..@sizeOf(@TypeOf(cmd_headers[0]))], 0);
+    @memset(@as([*]u8, @ptrCast(&received_fis[slot]))[0..256], 0);
+    @memset(@as([*]u8, @ptrCast(&cmd_tables[slot]))[0..@sizeOf(HbaCmdTable)], 0);
 
     portWrite(port_no, PORT_CLB, @intCast(clb_phys & 0xFFFFFFFF));
     portWrite(port_no, PORT_CLBU, @intCast((clb_phys >> 32) & 0xFFFFFFFF));
@@ -278,9 +288,9 @@ fn probePort(port_no: u32) void {
     portWrite(port_no, PORT_FBU, @intCast((fb_phys >> 32) & 0xFFFFFFFF));
 
     // Setup command header 0 to point to command table
-    cmd_headers[drive_count][0].ctba = @intCast(ctba_phys & 0xFFFFFFFF);
-    cmd_headers[drive_count][0].ctbau = @intCast((ctba_phys >> 32) & 0xFFFFFFFF);
-    cmd_headers[drive_count][0].prdtl = 1;
+    cmd_headers[slot][0].ctba = @intCast(ctba_phys & 0xFFFFFFFF);
+    cmd_headers[slot][0].ctbau = @intCast((ctba_phys >> 32) & 0xFFFFFFFF);
+    cmd_headers[slot][0].prdtl = 1;
 
     // Clear error & interrupt status
     portWrite(port_no, PORT_SERR, 0xFFFFFFFF);
@@ -291,26 +301,27 @@ fn probePort(port_no: u32) void {
     if (!startPort(port_no)) return;
 
     // Identify drive to get sector count
-    const sectors = identifyDrive(port_no, drive_count);
+    const sectors = identifyDrive(port_no, slot);
+    if (sectors == 0) return;
 
     const d = &drives[drive_count];
     d.port_no = port_no;
-    d.slot_idx = drive_count;
-    d.sector_count = if (sectors > 0) sectors else 2097152; // Fallback 1GB
-
-    @memset(d.block_dev.name[0..], 0);
-    const prefix = "ahci";
-    @memcpy(d.block_dev.name[0..prefix.len], prefix);
-    d.block_dev.name[prefix.len] = @intCast('0' + drive_count);
-    d.block_dev.sector_size = 512;
-    d.block_dev.readFn = readSectorWrapper;
-    d.block_dev.writeFn = writeSectorWrapper;
-    d.block_dev.totalSectorsFn = totalSectorsWrapper;
-
-    blockdev.register(&d.block_dev);
+    d.slot_idx = slot;
+    d.sector_count = sectors;
+    var name: [32]u8 = @splat(0);
+    name[0..4].* = "ahci".*;
+    name[4] = @intCast('0' + drive_count);
+    d.block_dev = .{
+        .name = name,
+        .readFn = readSectorWrapper,
+        .writeFn = writeSectorWrapper,
+        .totalSectorsFn = totalSectorsWrapper,
+        .flushFn = flushWrapper,
+    };
+    if (!blockdev.register(&d.block_dev)) return;
 
     port.serialWrite("[AHCI] Drive registered as ");
-    port.serialWrite(d.block_dev.name[0 .. prefix.len + 1]);
+    port.serialWrite(blockdev.name(&d.block_dev));
     port.serialWrite(" (");
     port.serialWriteDec(d.sector_count * 512 / (1024 * 1024));
     port.serialWrite(" MB)\n");
@@ -318,140 +329,74 @@ fn probePort(port_no: u32) void {
     drive_count += 1;
 }
 
+fn issue(port_no: u32, slot: usize, command: u8, lba: u64) bool {
+    if (failed[slot]) return false;
+    const hz = @max(tsc.frequency, 1_000_000_000);
+    var start = tsc.read();
+    while (portRead(port_no, PORT_TFD) & (ATA_DEV_BUSY | ATA_DEV_DRQ) != 0 or
+        portRead(port_no, PORT_CI) & 1 != 0)
+    {
+        if (tsc.read() -% start >= hz) {
+            serialTimeout(slot);
+            return false;
+        }
+        asm volatile ("pause");
+    }
+
+    const table = &cmd_tables[slot];
+    @memset(&table.cfis, 0);
+    table.cfis[0] = FIS_TYPE_REG_H2D;
+    table.cfis[1] = 0x80;
+    table.cfis[2] = command;
+    if (command == ATA_CMD_READ_DMA_EXT or command == ATA_CMD_WRITE_DMA_EXT) {
+        for ([_]usize{ 4, 5, 6, 8, 9, 10 }, 0..) |byte, i| {
+            table.cfis[byte] = @truncate(lba >> @as(u6, @intCast(i * 8)));
+        }
+        table.cfis[7] = 0x40;
+        table.cfis[12] = 1;
+    }
+
+    const header = &cmd_headers[slot][0];
+    header.flags = 5 | (if (command == ATA_CMD_WRITE_DMA_EXT) @as(u16, 1 << 6) else 0);
+    header.prdbc = 0;
+    const has_data = command != ATA_CMD_FLUSH_CACHE_EXT;
+    header.prdtl = if (has_data) 1 else 0;
+    if (has_data) {
+        const addr = @intFromPtr(&dma_buffers[slot]);
+        table.prdt_entry[0] = .{ .dba = @truncate(addr), .dbau = @truncate(addr >> 32), .reserved = 0, .dbc = 511 };
+    }
+
+    portWrite(port_no, PORT_IS, 0xffffffff);
+    asm volatile ("sfence" ::: .{ .memory = true });
+    portWrite(port_no, PORT_CI, 1);
+    start = tsc.read();
+    const budget = if (has_data) hz else hz * 5;
+    while (portRead(port_no, PORT_CI) & 1 != 0) {
+        if (portRead(port_no, PORT_IS) & (1 << 30) != 0) {
+            // The controller can keep PxCI set on an error. Do not reuse DMA buffers.
+            failed[slot] = true;
+            return false;
+        }
+        if (tsc.read() -% start >= budget) {
+            serialTimeout(slot);
+            return false;
+        }
+        asm volatile ("pause");
+    }
+    asm volatile ("lfence" ::: .{ .memory = true });
+    return portRead(port_no, PORT_IS) & (1 << 30) == 0 and
+        portRead(port_no, PORT_TFD) & (ATA_DEV_ERR | ATA_DEV_FAULT) == 0 and
+        (!has_data or @as(*volatile u32, &header.prdbc).* == 512);
+}
+
+fn serialTimeout(slot: usize) void {
+    failed[slot] = true;
+    port.serialWrite("[AHCI] request timed out\n");
+}
+
 fn identifyDrive(port_no: u32, slot_idx: usize) u64 {
-    const ct = &cmd_tables[slot_idx];
-    @memset(ct.cfis[0..], 0);
-    ct.cfis[0] = FIS_TYPE_REG_H2D;
-    ct.cfis[1] = 0x80; // Command bit
-    ct.cfis[2] = ATA_CMD_IDENTIFY;
-
-    ct.prdt_entry[0].dba = @intCast(@intFromPtr(&dma_buffer) & 0xFFFFFFFF);
-    ct.prdt_entry[0].dbau = @intCast((@intFromPtr(&dma_buffer) >> 32) & 0xFFFFFFFF);
-    ct.prdt_entry[0].dbc = (512 - 1) | (1 << 31);
-
-    cmd_headers[slot_idx][0].flags = 5; // 5 DWORDS in FIS
-    cmd_headers[slot_idx][0].prdtl = 1;
-
-    portWrite(port_no, PORT_CI, 1);
-
-    var spins: u32 = 0;
-    while ((portRead(port_no, PORT_CI) & 1) != 0 and spins < 500_000) : (spins += 1) {
-        asm volatile ("pause" ::: .{ .memory = true });
-    }
-
-    if ((portRead(port_no, PORT_CI) & 1) == 0) {
-        // Words 100-103 contain 48-bit total sectors
-        const ptr16: [*]const u16 = @ptrCast(&dma_buffer);
-        const lba48: u64 = @as(u64, ptr16[100]) |
-            (@as(u64, ptr16[101]) << 16) |
-            (@as(u64, ptr16[102]) << 32) |
-            (@as(u64, ptr16[103]) << 48);
-        if (lba48 > 0) return lba48;
-    }
-    return 0;
-}
-
-pub fn readSector(port_no: u32, slot_idx: usize, lba: u64, buf: []u8) bool {
-    if (buf.len < 512) return false;
-
-    // Wait until port is not busy
-    var spins: u32 = 0;
-    while ((portRead(port_no, PORT_TFD) & (ATA_DEV_BUSY | ATA_DEV_DRQ)) != 0 and spins < 100_000) : (spins += 1) {
-        asm volatile ("pause" ::: .{ .memory = true });
-    }
-
-    const ct = &cmd_tables[slot_idx];
-    @memset(ct.cfis[0..], 0);
-    ct.cfis[0] = FIS_TYPE_REG_H2D;
-    ct.cfis[1] = 0x80; // Command bit
-    ct.cfis[2] = ATA_CMD_READ_DMA_EXT;
-
-    ct.cfis[4] = @intCast(lba & 0xFF);
-    ct.cfis[5] = @intCast((lba >> 8) & 0xFF);
-    ct.cfis[6] = @intCast((lba >> 16) & 0xFF);
-    ct.cfis[7] = 0x40; // LBA mode
-
-    ct.cfis[8] = @intCast((lba >> 24) & 0xFF);
-    ct.cfis[9] = @intCast((lba >> 32) & 0xFF);
-    ct.cfis[10] = @intCast((lba >> 40) & 0xFF);
-
-    ct.cfis[12] = 1; // Sector count low
-    ct.cfis[13] = 0; // Sector count high
-
-    ct.prdt_entry[0].dba = @intCast(@intFromPtr(&dma_buffer) & 0xFFFFFFFF);
-    ct.prdt_entry[0].dbau = @intCast((@intFromPtr(&dma_buffer) >> 32) & 0xFFFFFFFF);
-    ct.prdt_entry[0].dbc = (512 - 1) | (1 << 31);
-
-    cmd_headers[slot_idx][0].flags = 5; // 5 DWORDS, read
-    cmd_headers[slot_idx][0].prdtl = 1;
-
-    portWrite(port_no, PORT_IS, 0xFFFFFFFF);
-    portWrite(port_no, PORT_CI, 1);
-
-    spins = 0;
-    while ((portRead(port_no, PORT_CI) & 1) != 0 and spins < 500_000) : (spins += 1) {
-        asm volatile ("pause" ::: .{ .memory = true });
-    }
-
-    if ((portRead(port_no, PORT_IS) & (1 << 30)) != 0) { // Taskfile error
-        return false;
-    }
-
-    if ((portRead(port_no, PORT_CI) & 1) == 0) {
-        @memcpy(buf[0..512], dma_buffer[0..512]);
-        return true;
-    }
-    return false;
-}
-
-pub fn writeSector(port_no: u32, slot_idx: usize, lba: u64, buf: []const u8) bool {
-    if (buf.len < 512) return false;
-
-    var spins: u32 = 0;
-    while ((portRead(port_no, PORT_TFD) & (ATA_DEV_BUSY | ATA_DEV_DRQ)) != 0 and spins < 100_000) : (spins += 1) {
-        asm volatile ("pause" ::: .{ .memory = true });
-    }
-
-    @memcpy(dma_buffer[0..512], buf[0..512]);
-
-    const ct = &cmd_tables[slot_idx];
-    @memset(ct.cfis[0..], 0);
-    ct.cfis[0] = FIS_TYPE_REG_H2D;
-    ct.cfis[1] = 0x80;
-    ct.cfis[2] = ATA_CMD_WRITE_DMA_EXT;
-
-    ct.cfis[4] = @intCast(lba & 0xFF);
-    ct.cfis[5] = @intCast((lba >> 8) & 0xFF);
-    ct.cfis[6] = @intCast((lba >> 16) & 0xFF);
-    ct.cfis[7] = 0x40;
-
-    ct.cfis[8] = @intCast((lba >> 24) & 0xFF);
-    ct.cfis[9] = @intCast((lba >> 32) & 0xFF);
-    ct.cfis[10] = @intCast((lba >> 40) & 0xFF);
-
-    ct.cfis[12] = 1;
-    ct.cfis[13] = 0;
-
-    ct.prdt_entry[0].dba = @intCast(@intFromPtr(&dma_buffer) & 0xFFFFFFFF);
-    ct.prdt_entry[0].dbau = @intCast((@intFromPtr(&dma_buffer) >> 32) & 0xFFFFFFFF);
-    ct.prdt_entry[0].dbc = (512 - 1) | (1 << 31);
-
-    cmd_headers[slot_idx][0].flags = 5 | (1 << 6); // 5 DWORDS, write bit (bit 6)
-    cmd_headers[slot_idx][0].prdtl = 1;
-
-    portWrite(port_no, PORT_IS, 0xFFFFFFFF);
-    portWrite(port_no, PORT_CI, 1);
-
-    spins = 0;
-    while ((portRead(port_no, PORT_CI) & 1) != 0 and spins < 500_000) : (spins += 1) {
-        asm volatile ("pause" ::: .{ .memory = true });
-    }
-
-    if ((portRead(port_no, PORT_IS) & (1 << 30)) != 0) {
-        return false;
-    }
-
-    return (portRead(port_no, PORT_CI) & 1) == 0;
+    if (!issue(port_no, slot_idx, ATA_CMD_IDENTIFY, 0)) return 0;
+    return @import("std").mem.readInt(u64, dma_buffers[slot_idx][200..208], .little);
 }
 
 fn getDriveFromDev(dev: *blockdev.BlockDevice) ?*AhciDrive {
@@ -464,15 +409,26 @@ fn getDriveFromDev(dev: *blockdev.BlockDevice) ?*AhciDrive {
 
 fn readSectorWrapper(dev: *blockdev.BlockDevice, sector: u64, buf: []u8) bool {
     const d = getDriveFromDev(dev) orelse return false;
-    return readSector(d.port_no, d.slot_idx, sector, buf);
+    if (buf.len != 512 or sector >= d.sector_count) return false;
+    if (!issue(d.port_no, d.slot_idx, ATA_CMD_READ_DMA_EXT, sector)) return false;
+    @memcpy(buf, &dma_buffers[d.slot_idx]);
+    return true;
 }
 
 fn writeSectorWrapper(dev: *blockdev.BlockDevice, sector: u64, buf: []const u8) bool {
     const d = getDriveFromDev(dev) orelse return false;
-    return writeSector(d.port_no, d.slot_idx, sector, buf);
+    if (buf.len != 512 or sector >= d.sector_count or failed[d.slot_idx]) return false;
+    @memcpy(&dma_buffers[d.slot_idx], buf);
+    return issue(d.port_no, d.slot_idx, ATA_CMD_WRITE_DMA_EXT, sector);
 }
 
 fn totalSectorsWrapper(dev: *blockdev.BlockDevice) u64 {
     const d = getDriveFromDev(dev) orelse return 0;
     return d.sector_count;
+}
+
+
+fn flushWrapper(dev: *blockdev.BlockDevice) bool {
+    const d = getDriveFromDev(dev) orelse return false;
+    return issue(d.port_no, d.slot_idx, ATA_CMD_FLUSH_CACHE_EXT, 0);
 }

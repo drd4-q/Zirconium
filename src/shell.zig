@@ -168,6 +168,7 @@ const command_table = [_]CmdEntry{
     .{ .name = "cp", .run = files.cmdCopy },
     .{ .name = "hexdump", .run = files.cmdHexdump },
     .{ .name = "mkfs", .run = runMkfs },
+    .{ .name = "lsblk", .run = runLsblk },
     .{ .name = "df", .run = runDf },
     .{ .name = "uptime", .run = runUptime },
     .{ .name = "mount", .run = runMount },
@@ -463,20 +464,92 @@ fn runMount(_: []const u8) void {
     vfs.printMounts();
 }
 
-/// mkfs — reformat /mnt/disk as a blank FAT16 volume (destroys contents).
-fn runMkfs(_: []const u8) void {
-    vga.write("  Formatting /mnt/disk as FAT16...\n");
-    if (fat16.isMounted()) {
-        vga.write("  Unmounting existing filesystem\n");
-        _ = @import("fs/vfs.zig").unmount("/mnt/disk");
-        fat16.resetMountState();
+fn runLsblk(_: []const u8) void {
+    const blockdev = @import("fs/blockdev.zig");
+    const partition = @import("fs/partition.zig");
+    vga.write("NAME  TYPE/PARENT  SIZE (bytes)  MOUNTED  ACCESS\n");
+    for (blockdev.devices[0..blockdev.device_count]) |dev| {
+        vga.write(blockdev.name(dev));
+        if (partition.getPartitionFromDev(dev)) |part| {
+            vga.write("  part/");
+            vga.write(blockdev.name(part.parent_dev));
+        } else {
+            vga.write("  disk");
+        }
+        vga.write("  ");
+        vga.writeDec(blockdev.totalSectors(dev) *| dev.sector_size);
+        vga.write(if (dev.retained) "  yes" else "  no");
+        vga.write(if (dev.read_only) "  ro\n" else "  rw\n");
     }
-    if (fat16.format()) {
-        vga.write("  Done. Disk is mounted and empty.\n");
-    } else {
-        vga.setColor(.light_red, .black);
-        vga.write("  mkfs failed\n");
-        vga.setColor(.white, .black);
+}
+
+fn runMkfs(args: []const u8) void {
+    const blockdev = @import("fs/blockdev.zig");
+    const name = std.mem.trim(u8, args, " \t");
+    if (name.len == 0 or std.mem.indexOfAny(u8, name, " \t") != null) {
+        vga.write("Usage: mkfs <device> (see lsblk)\n");
+        return;
+    }
+    const dev = blockdev.findByName(name) orelse {
+        vga.write("mkfs: device not found\n");
+        return;
+    };
+    fat16.checkFormat(dev) catch |err| return printMkfsError(err);
+    const registration = dev.registration;
+    const sectors = blockdev.totalSectors(dev);
+    vga.write("Format ");
+    vga.write(name);
+    vga.write(" as FAT16 (");
+    vga.writeDec(sectors * dev.sector_size);
+    vga.write(" bytes). Existing data will be lost. Type yes: ");
+    if (!confirmDiskWrite()) {
+        vga.write("mkfs: cancelled\n");
+        return;
+    }
+    // Deferred polling can remove a USB drive and reuse its slot and name.
+    const confirmed = blockdev.findByName(name) orelse return vga.write("mkfs: device changed\n");
+    if (confirmed.registration != registration or blockdev.totalSectors(confirmed) != sectors)
+        return vga.write("mkfs: device changed\n");
+    fat16.format(confirmed) catch |err| return printMkfsError(err);
+    vga.write("mkfs: FAT16 format complete\n");
+}
+
+fn printMkfsError(err: anyerror) void {
+    vga.write(switch (err) {
+        error.Mounted => "mkfs: mounted filesystem overlaps the target\n",
+        error.ReadOnly => "mkfs: device is read-only\n",
+        error.UnsupportedGeometry => "mkfs: unsupported FAT16 device geometry\n",
+        error.WriteFailed => "mkfs: write failed or timed out\n",
+        error.FlushFailed => "mkfs: cache flush failed or timed out\n",
+        else => unreachable,
+    });
+}
+
+fn confirmDiskWrite() bool {
+    var input: [3]u8 = undefined;
+    var len: usize = 0;
+    while (true) {
+        root.scheduler.pollDeferred();
+        const ch = kb.pollKey() orelse serialPollKey() orelse {
+            asm volatile ("hlt");
+            continue;
+        };
+        switch (ch) {
+            '\n', '\r', 0x1b => {
+                vga.putChar('\n');
+                return ch != 0x1b and len == input.len and eql(&input, "yes");
+            },
+            0x08 => if (len > 0) {
+                len -= 1;
+                vga.write("\x08 \x08");
+            },
+            0x20...0x7e => {
+                if (len < input.len) input[len] = ch;
+                len +|= 1;
+                vga.putChar(ch);
+            },
+            else => {},
+        }
     }
 }
 

@@ -53,7 +53,8 @@ run.bat                            # Windows equivalent (patch_iso.py / qemu-img
   target `x86_64-freestanding` with `sse3/ssse3/sse4_1/sse4_2/avx/avx2` removed via
   `cpu_features_sub` (SSE/SSE2 stay — don't emit wide vector ops).
 - Disk: `run.sh` creates a 64 MB `disk.img` + `mkfs.fat -F 16` when missing (leaves it raw
-  if `mkfs.fat` is absent — format in-guest with `mkfs`). `create_disk.sh` builds a second
+  if `mkfs.fat` is absent). In the guest, use `lsblk` and `mkfs <device>` to format a blank
+  device. `create_disk.sh` builds a second
   test disk (`disk2.img`) via mtools (`mformat`/`mcopy`).
 
 ## Testing — two harnesses
@@ -122,6 +123,7 @@ multi-controller USB, and — when `disk.img` exists — one with
 | `tools/test_hidpp.zig` | Host-side test of the HID++ protocol: the report formats, the requests, the feature table. |
 | `tools/test_hid_report.zig` | Host-side test of the HID report descriptor parser, using QEMU's keyboard/tablet descriptors and a numbered receiver descriptor. |
 | `tools/test_fat32_log.py` | Boots a FAT32 image and checks mount, `KERNEL.LOG`, nested dirs, multi-cluster append/copy. |
+| `tools/test_disk_safety.py` | Boots `kernel.iso` with temporary disks, checks `lsblk`, confirmation and mount refusal, compares SHA-256 hashes, and injects write/cache-flush errors. The optional `--case timeout` requires QEMU blkdebug with `delay-ns` support. |
 | `tools/create_guest_disk.py` | Builds the sample guest kernels and copies them into `disk.img` under `/vms/`. |
 
 **The host-side tests import the real code**, not a copy of it: the modules they need
@@ -684,8 +686,11 @@ serial log, the way the other drivers in the tree do.
   `/KERNEL.LOG` through a 64 KiB async RAM queue with early-boot replay and best-effort
   panic flush; `klog status|flush|dump|clear` is available. `tools/test_fat32_log.py`
   validates a 1 GiB image, nested files, multi-cluster append/copy, and a cluster above
-  `0xFFFF`. `mkfs` still reformats FAT16 only. `drivers/ahci.zig` and `fs/partition.zig`
-  (MBR/GPT) exist alongside virtio-blk. `vfs.isStaticHandle` prevents `kfree` on the
+  `0xFFFF`. `lsblk` lists device names, parent disks, capacity, mount state and access.
+  `mkfs <device>` creates FAT16 after displaying the selected size and reading an exact
+  `yes`. It refuses overlapping mounts and verifies that the selected registration has
+  survived any USB hotplug during confirmation. Formatting succeeds after the block device
+  flushes. The new filesystem can be picked up by the normal boot scan. `vfs.isStaticHandle` prevents `kfree` on the
   static `open_files` BSS array — don't "fix" handle allocation in a way that bypasses it.
 - **Framebuffer/GUI:** `src/entry.S` requests a linear 1024x768x32 framebuffer (multiboot
   VIDEO flag). **The bootloader is Limine, and it sets the video mode itself** — there is
@@ -899,21 +904,12 @@ FAT16 or FAT32 volume, so a stick whose filesystem the kernel does not know
 (Ventoy's own partition, for instance) gets no kernel log at all - the
 messages stay in the serial log and in RAM.
 
-**The virtio-blk driver had never worked.** The device status register of
-the legacy virtio interface is **eight bits** wide, and the driver wrote it
-with `outl` - four bytes - so the status never stuck, the queue was never
-enabled, and every request timed out.  The disk was neither read nor
-written: the kernel log was always empty, and `TC-VFS-02` had been
-PROGRESSIVE rather than PASSED for exactly that reason.  The status is
-written byte by byte now, the queue address has its enable bit set, and
-the ring memory and the request buffers are sized for the queue QEMU
-offers (1024 descriptors).
-
-The order of the writes matters too: the descriptors have to reach the
-device before the available ring is updated, so there is an `sfence`
-between them.  Without it the compiler may move the stores after the ring
-update, the device works from the previous descriptor, and a read returns
-the sector before the one that was asked for.
+**Virtio-blk PCI storage** uses the transitional device's legacy I/O BAR. The
+device status is eight bits and QueuePFN contains the physical page number.
+Each disk has its own ring and DMA buffer. Publish descriptors and the ring
+entry before advancing the available index, then notify the device. A timed-out
+chain keeps its DMA memory reserved and the driver rejects further I/O to that
+disk. The flush request has a header and status byte, with no data descriptor.
 
 ## When the machine comes up with a black screen
 
