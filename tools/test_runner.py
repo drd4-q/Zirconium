@@ -206,6 +206,7 @@ def main():
         "[USER-NET] Connected to 10.0.2.2:80 via sys_connect",
         "[USER-HEAP] malloc(64)+malloc(128) via SYS_BRK OK",
         "[USER-HEAP] free + reuse OK",
+        "[MEM] OK native uaccess",
         "[FPU] OK task 2 int80",
         "[FPU] OK task 2 preemption",
         "[FPU] OK task 3 int80",

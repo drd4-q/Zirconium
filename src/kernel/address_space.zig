@@ -11,6 +11,17 @@ pub const USER_BASE: u64 = 0x3000000; // User code starts at 48MB (after kernel)
 pub const USER_STACK_TOP: u64 = 0x80000000; // 2GB - user stack top
 pub const USER_STACK_SIZE = @import("task.zig").USER_STACK_SIZE;
 
+// Software PTE bits. PROT_NONE leaves retain ownership without ring-3 access.
+pub const shared: u64 = 1 << 10;
+pub const inaccessible: u64 = 1 << 11;
+const owned = vmm.PAGE_USER | inaccessible;
+
+pub fn imageFits(start: u64, size: u64) bool {
+    const limit = @import("task.zig").MMAP_BASE;
+    if (start < 4096 or start >= limit or size > limit - start) return false;
+    return start + size <= @intFromPtr(&__kernel_start) or start >= @intFromPtr(&__kernel_end);
+}
+
 pub const AddressSpace = struct {
     pml4_phys: u64,
 
@@ -58,12 +69,17 @@ pub const AddressSpace = struct {
         for (src, 0..) |entry, i| {
             if (level == 4 and i >= 256 or entry & vmm.PAGE_PRESENT == 0 or
                 (level > 1 and entry & vmm.PAGE_SIZE != 0) or
-                (level == 1 and entry & vmm.PAGE_USER == 0))
+                (level == 1 and entry & owned == 0))
             {
                 dst[i] = entry;
                 continue;
             }
             const old = entry & vmm.PAGE_ADDR_MASK;
+            if (level == 1 and entry & shared != 0) {
+                pmm.incRef(old);
+                dst[i] = entry;
+                continue;
+            }
             const page = (if (level == 1) pmm.allocPage() else copyTable(old, level - 1)) orelse {
                 freeTable(phys, level);
                 return null;
@@ -84,7 +100,7 @@ pub const AddressSpace = struct {
             if (entry & vmm.PAGE_PRESENT == 0) continue;
             const page = entry & vmm.PAGE_ADDR_MASK;
             if (level == 1) {
-                if (entry & vmm.PAGE_USER != 0) pmm.freePage(page);
+                if (entry & owned != 0) pmm.freePage(page);
             } else if (entry & vmm.PAGE_SIZE == 0) {
                 freeTable(page, level - 1);
             }
@@ -107,7 +123,11 @@ pub const AddressSpace = struct {
         return (self.userLeaf(vaddr) orelse return null) & vmm.PAGE_ADDR_MASK;
     }
 
-    fn userLeaf(self: AddressSpace, vaddr: u64) ?u64 {
+    pub fn userLeaf(self: AddressSpace, vaddr: u64) ?u64 {
+        return (self.leafPtr(vaddr) orelse return null).*;
+    }
+
+    fn leafPtr(self: AddressSpace, vaddr: u64) ?*u64 {
         const pml4: [*]const u64 = @ptrFromInt(self.pml4_phys);
         const pml4_e = pml4[@intCast((vaddr >> 39) & 0x1FF)];
         if (pml4_e & vmm.PAGE_PRESENT == 0) return null;
@@ -122,11 +142,57 @@ pub const AddressSpace = struct {
         if (pd_e & vmm.PAGE_PRESENT == 0) return null;
         if (pd_e & vmm.PAGE_SIZE != 0) return null;
 
-        const pt: [*]const u64 = @ptrFromInt(pd_e & vmm.PAGE_ADDR_MASK);
-        const pt_e = pt[@intCast((vaddr >> 12) & 0x1FF)];
-        if (pt_e & vmm.PAGE_PRESENT == 0) return null;
-        if (pt_e & vmm.PAGE_USER == 0) return null;
-        return pt_e;
+        const pt: [*]u64 = @ptrFromInt(pd_e & vmm.PAGE_ADDR_MASK);
+        const slot = &pt[(vaddr >> 12) & 511];
+        if (slot.* & vmm.PAGE_PRESENT == 0 or slot.* & owned == 0) return null;
+        return slot;
+    }
+
+    pub fn change(self: AddressSpace, start: u64, len: u64, flags: ?u64) bool {
+        const active = vmm.getCurrentCr3();
+        vmm.loadCr3(@import("scheduler.zig").kernel_cr3);
+        defer vmm.loadCr3(active);
+        // Preflight the entire range so a hole cannot cause a partial mprotect.
+        if (flags != null) {
+            var a = start;
+            while (a < start + len) : (a += 4096) {
+                if (self.leafPtr(a) == null) return false;
+            }
+        }
+        var a = start;
+        while (a < start + len) : (a += 4096) {
+            const slot = self.leafPtr(a) orelse continue;
+            if (flags) |f| {
+                slot.* = (slot.* & (vmm.PAGE_ADDR_MASK | shared | vmm.PAGE_PRESENT)) | f;
+            } else {
+                pmm.freePage(slot.* & vmm.PAGE_ADDR_MASK);
+                slot.* = 0;
+            }
+        }
+        return true;
+    }
+
+    pub fn findGap(self: AddressSpace, start: u64, limit: u64, size: u64) ?u64 {
+        const active = vmm.getCurrentCr3();
+        vmm.loadCr3(@import("scheduler.zig").kernel_cr3);
+        defer vmm.loadCr3(active);
+        var base = start;
+        var a = start;
+        while (a < limit) : (a += 4096) {
+            if (self.leafPtr(a) != null) base = a + 4096;
+            if (a + 4096 - base >= size) return base;
+        }
+        return null;
+    }
+
+    pub fn futexKey(self: AddressSpace, addr: u64, private: bool) ?u64 {
+        const active = vmm.getCurrentCr3();
+        vmm.loadCr3(@import("scheduler.zig").kernel_cr3);
+        defer vmm.loadCr3(active);
+        const entry = self.userLeaf(addr) orelse return null;
+        if (entry & vmm.PAGE_USER == 0) return null;
+        if (!private and entry & shared != 0) return (entry & vmm.PAGE_ADDR_MASK) | (addr & 4095);
+        return (1 << 63) | ((self.pml4_phys >> 12) << 32) | addr;
     }
 
     /// pipe(2) returns two adjacent 32-bit descriptors, possibly spanning pages.
@@ -142,6 +208,7 @@ pub const AddressSpace = struct {
         var va = address;
         while (va < address + len) : (va = (va & ~@as(u64, 4095)) + 4096) {
             const entry = self.userLeaf(va) orelse return false;
+            if (entry & vmm.PAGE_USER == 0) return false;
             if (write and entry & vmm.PAGE_WRITE == 0) return false;
         }
         return true;
@@ -162,6 +229,10 @@ pub const AddressSpace = struct {
         if (vaddr_start +% size < vaddr_start) return false; // wrap
         const start = vaddr_start & ~@as(u64, 0xFFF);
         const end = (vaddr_start + size + 0xFFF) & ~@as(u64, 0xFFF);
+        // One leaf table per 2 MiB split, plus the data frames. The
+        // inherited identity map already supplies the upper levels.
+        const tables = ((end - 1) >> 21) - (start >> 21) + 1;
+        if ((end - start) / 4096 + tables > pmm.free_pages) return false;
         var vaddr = start;
         while (vaddr < end) : (vaddr += 0x1000) {
             if (self.translate(vaddr) != null) continue;
@@ -218,6 +289,7 @@ pub const AddressSpace = struct {
 
         const pt = nextPageTable(pd, pd_idx, vmm.PAGE_WRITE | vmm.PAGE_USER, .pt);
         setTableEntry(pt, pt_idx, paddr, flags | vmm.PAGE_PRESENT | vmm.PAGE_USER);
+        if (flags & inaccessible != 0) pt[pt_idx] &= ~vmm.PAGE_USER;
         vmm.invalidatePage(vaddr);
     }
 
@@ -279,7 +351,7 @@ fn nextPageTable(table: [*]u64, index: u16, flags: u64, child_level: ChildLevel)
             const new_page = pmm.allocPage() orelse panic.kernelPanic("ADDRSPACE: OOM splitting huge page");
             const child: [*]u64 = @ptrFromInt(new_page);
             const base_phys = entry & vmm.PAGE_ADDR_MASK;
-            const inherited = entry & 0xFFF & ~vmm.PAGE_SIZE;
+            const inherited = entry & ~vmm.PAGE_ADDR_MASK & ~vmm.PAGE_SIZE;
             const stride: u64 = switch (child_level) {
                 .pd => 0x200000, // 1GB split into 512 × 2MB
                 .pt => 0x1000, // 2MB split into 512 × 4KB

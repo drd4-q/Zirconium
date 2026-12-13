@@ -101,7 +101,9 @@
 - [x] Virtual memory manager (VMM, page tables, mapPage/unmapPage)
 - [x] Kernel heap allocator (kmalloc/kfree/krealloc, free-list with coalescing)
 - [x] User-space heap allocator (malloc/free via SYS_BRK=12; user-side free-list allocator in `src/user/heap.zig`)
-- [ ] Shared memory between processes
+- [x] Anonymous MAP_SHARED across fork and FUTEX_WAIT/FUTEX_WAKE with timeout
+- [x] Linux munmap, mprotect and reuse of anonymous mapping holes
+- [x] Linux poll/select descriptor readiness and timeouts. See `tools/test_memory.py`.
 - [x] Reference counts and COW fault handler in `vmm.handlePageFault`
 
 ### Process management
@@ -187,9 +189,7 @@
 - [x] 16bpp RGB565 LFB support (the bootloader lands on 16bpp when no 32bpp mode exists;
       without it the machine gets no framebuffer at all)
 - [x] NX for kernel/RAM pages, and no `PAGE_USER` on the inherited identity map
-- [ ] W^X for user segments: with NXE on, ELF/PE data segments are still executable because the
-      loaders map every segment with the same flags. Honour `PF_X` (omit `PAGE_NX` only for
-      executable segments) now that `entry.S` enables NXE.
+- [x] ELF and PE W^X, NX user stacks and heaps, RX signal trampoline and PE thunks
 - [x] Switch RSP at syscall waits and schedule via INT 0x82 or the LAPIC tick.
       BSP wait slots cover sleep, keyboard/COM1, child exit, TCP reads and
       slow virtio descriptor reads. Check idle ticks in `tools/test_blocking.py`.
@@ -206,20 +206,15 @@
 
 ### Kernel audit findings
 - [x] Fork copies supervisor huge entries verbatim and leaves kernel reference counts unchanged.
-- [ ] `uaccess` is called before the task's CR3 is active in `process.setup` /
-      `setupWindowsStack`, so the PE TEB/CRT writes land on kernel-visible physical memory
-      instead of the task's freshly mapped pages. Needs writes through the target address
-      space (as `pe.zig` does) or a switch/restore around init.
+- [x] Initialize PE TEB and CRT via physical aliases in the target address space.
 - [x] The address space owns its stack mappings and releases them on teardown.
 - [x] Preserve x87, MXCSR and XMM0–XMM15 on kernel entry and ring-3 task switches. Native fork
       inherits the live image. Successful exec and execve reset it. The boot self-test checks
       INT 0x80 and timer preemption for both ring-3 tasks.
 - [x] Keep Win32 thunk dispatch within the 16 KiB task kernel stack. Reuse large buffers
       outside the stack and isolate formatting and string handling from the general dispatcher.
-- [ ] Validate native SYS_SEND and SYS_RECV user buffers. SYS_READ and SYS_WRITE
-      now use uaccess range checks. Also check page permissions for user buffers.
-- [ ] `readUserStr` dereferences an unvalidated user pointer and its `?` return can never
-      be null, making the caller's EFAULT branch unreachable.
+- [x] Validate user pages and permissions for native SYS_SEND, SYS_RECV, SYS_CONNECT,
+      SYS_READ and SYS_WRITE. Use uaccess for NUL-terminated strings in readUserStr.
 - [x] Failed exec releases the new image and stack and restores the previous task state.
 - [x] Invalidate FAT16 cluster position on open so a failed exec of a short file
       cannot substitute its contents for the next executable.

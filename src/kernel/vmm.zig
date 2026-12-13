@@ -12,19 +12,23 @@ pub const PAGE_NX: u64 = 1 << 63;
 pub const PAGE_ADDR_MASK: u64 = 0x000FFFFFFFFFF000;
 
 pub fn getCurrentCr3() u64 {
-    return asm volatile ("movq %%cr3, %[ret]" : [ret] "=r" (-> u64));
+    return asm volatile ("movq %%cr3, %[ret]"
+        : [ret] "=r" (-> u64),
+    );
 }
 
 pub fn loadCr3(cr3: u64) void {
     asm volatile ("movq %[cr3], %%cr3"
         :
-        : [cr3] "r" (cr3)
-        : .{ .memory = true }
-    );
+        : [cr3] "r" (cr3),
+        : .{ .memory = true });
 }
 
 pub fn invalidatePage(vaddr: u64) void {
-    asm volatile ("invlpg (%[addr])" : : [addr] "r" (vaddr) : .{ .memory = true });
+    asm volatile ("invlpg (%[addr])"
+        :
+        : [addr] "r" (vaddr),
+        : .{ .memory = true });
 }
 
 fn getTableEntry(table: [*]u64, index: u16) u64 {
@@ -45,6 +49,9 @@ pub fn handlePageFault(fault_addr: u64, error_code: u64) bool {
     const pt_idx: u16 = @intCast((fault_addr >> 12) & 0x1FF);
 
     const cr3 = getCurrentCr3();
+    const kernel = @import("scheduler.zig").kernel_cr3;
+    if (kernel != 0) loadCr3(kernel);
+    defer loadCr3(cr3);
     const pml4: [*]u64 = @ptrFromInt(cr3);
 
     const pml4_entry = getTableEntry(pml4, pml4_idx);
@@ -52,11 +59,11 @@ pub fn handlePageFault(fault_addr: u64, error_code: u64) bool {
     const pdpt: [*]u64 = @ptrFromInt(pml4_entry & PAGE_ADDR_MASK);
 
     const pdpt_entry = getTableEntry(pdpt, pdpt_idx);
-    if (pdpt_entry & PAGE_PRESENT == 0) return false;
+    if (pdpt_entry & (PAGE_PRESENT | PAGE_SIZE) != PAGE_PRESENT) return false;
     const pd: [*]u64 = @ptrFromInt(pdpt_entry & PAGE_ADDR_MASK);
 
     const pd_entry = getTableEntry(pd, pd_idx);
-    if (pd_entry & PAGE_PRESENT == 0) return false;
+    if (pd_entry & (PAGE_PRESENT | PAGE_SIZE) != PAGE_PRESENT) return false;
     const pt: [*]u64 = @ptrFromInt(pd_entry & PAGE_ADDR_MASK);
 
     const pt_entry = getTableEntry(pt, pt_idx);
@@ -74,11 +81,11 @@ pub fn handlePageFault(fault_addr: u64, error_code: u64) bool {
         @memcpy(@as([*]u8, @ptrFromInt(new_page))[0..4096], @as([*]const u8, @ptrFromInt(page_phys))[0..4096]);
         _ = pmm.decRef(page_phys);
 
-        const new_flags = (pt_entry & 0xFFF & ~PAGE_COW) | PAGE_WRITE | PAGE_PRESENT;
+        const new_flags = (pt_entry & ~PAGE_ADDR_MASK & ~PAGE_COW) | PAGE_WRITE | PAGE_PRESENT;
         setTableEntry(pt, pt_idx, new_page, new_flags);
     } else {
         // Only one owner left: convert to writable, clear COW
-        const new_flags = (pt_entry & 0xFFF & ~PAGE_COW) | PAGE_WRITE | PAGE_PRESENT;
+        const new_flags = (pt_entry & ~PAGE_ADDR_MASK & ~PAGE_COW) | PAGE_WRITE | PAGE_PRESENT;
         setTableEntry(pt, pt_idx, page_phys, new_flags);
     }
 

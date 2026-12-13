@@ -4,6 +4,7 @@ const task = @import("task.zig");
 const scheduler = @import("scheduler.zig");
 const access = @import("uaccess.zig");
 const Frame = isr.InterruptFrame;
+pub const trampoline: u64 = task.MMAP_LIMIT;
 const KILL = 9;
 const CHLD = 17;
 const STOP = 19;
@@ -156,13 +157,7 @@ fn enter(t: *task.Task, frame: *Frame, sig: u64, action: Action) bool {
     if (!checked(t, sp, len, true)) return false;
     const bytes: *[len]u8 = @ptrFromInt(sp);
     @memset(bytes, 0);
-    const restorer = if (action.flags & 0x04000000 != 0) action.restorer else blk: {
-        // Freestanding callers may omit SA_RESTORER. Current user stacks
-        // permit execution. musl provides its own rt_sigreturn stub.
-        const stub = [_]u8{ 0xb8, 15, 0, 0, 0, 0x0f, 0x05, 0x0f, 0x0b };
-        @memcpy(bytes[480..][0..stub.len], &stub);
-        break :blk sp + 480;
-    };
+    const restorer = if (action.flags & 0x04000000 != 0) action.restorer else trampoline;
     if (!checked(t, restorer, 1, false)) return false;
     _ = access.writeU64(sp, restorer);
     const context = sp + 8;

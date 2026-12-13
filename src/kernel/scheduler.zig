@@ -72,7 +72,7 @@ fn prepareUserStack(t: *task.Task, entry_vaddr: u64) bool {
     };
 
     const user_stack_virt = address_space.USER_STACK_TOP - task.USER_STACK_SIZE;
-    addr_space.mapUserRange(user_stack_virt, user_stack_phys, task.USER_STACK_SIZE, vmm.PAGE_WRITE);
+    addr_space.mapUserRange(user_stack_virt, user_stack_phys, task.USER_STACK_SIZE, vmm.PAGE_WRITE | vmm.PAGE_NX);
 
     t.saved_state = .{};
     t.saved_state.rip = entry_vaddr;
@@ -157,6 +157,7 @@ pub fn fork(frame: *isr.InterruptFrame, stack: u64, borrow: bool) void {
 const timer = @import("../drivers/timer.zig");
 const Wait = union(enum) {
     sleep: u64,
+    futex: struct { key: u64, deadline: ?u64 },
     input,
     socket,
     disk,
@@ -212,6 +213,30 @@ fn block(reason: Wait) void {
         park_on_stack(@intFromPtr(&irq_stacks[i]) + irq_stacks[i].len, pickNextUserTask(i) == null);
     }
     tasks[i].state = .running;
+}
+
+var timed_out: [task.MAX_TASKS]bool = @splat(false);
+
+// The BSP cannot switch user tasks between comparing the word and parking.
+pub fn futexWait(key: u64, duration: ?u64) isize {
+    const i: usize = @intCast(current_task);
+    timed_out[i] = false;
+    block(.{ .futex = .{ .key = key, .deadline = if (duration) |ticks| timer.tickCount() +% ticks else null } });
+    if (timed_out[i]) return -110;
+    return if (interrupted()) -4 else 0;
+}
+
+pub fn futexWake(key: u64, limit: u32) isize {
+    var count: u32 = 0;
+    for (waits[0..task_count], 0..) |slot, i| {
+        if (count == limit) break;
+        const reason = slot orelse continue;
+        if (reason == .futex and reason.futex.key == key) {
+            wake(i);
+            count += 1;
+        }
+    }
+    return count;
 }
 
 pub fn sleepMs(ms: u64) void {
@@ -287,6 +312,12 @@ fn wakeTimed() void {
         switch (reason) {
             .sleep => |deadline| if (@as(i64, @bitCast(now -% deadline)) >= 0) {
                 wake(i);
+            },
+            .futex => |f| if (f.deadline) |deadline| {
+                if (@as(i64, @bitCast(now -% deadline)) >= 0) {
+                    timed_out[i] = true;
+                    wake(i);
+                }
             },
             .child, .pipe => {},
             // Poll-driven transports retry in syscall context once per tick.

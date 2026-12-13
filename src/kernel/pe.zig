@@ -48,9 +48,6 @@ const IMAGE_ORDINAL_FLAG: u64 = 1 << 63;
 /// Where a PE goes when its preferred ImageBase cannot be used. Windows images
 /// normally want 0x140000000, which is above our user address range.
 const PE_FALLBACK_BASE: u64 = 0x30000000;
-/// Upper bound of the user address range we are willing to map an image into.
-const USER_IMAGE_LIMIT: u64 = 0x70000000;
-
 const Header = struct {
     machine: u16,
     section_count: u16,
@@ -194,7 +191,7 @@ fn parseHeader(data: []const u8) !Header {
 fn chooseBase(data: []const u8, hdr: Header) !u64 {
     const size = alignUp(hdr.image_size, hdr.section_align);
 
-    if (hdr.image_base >= 0x10000 and hdr.image_base + size <= USER_IMAGE_LIMIT) {
+    if (hdr.image_base >= 0x10000 and address_space.imageFits(hdr.image_base, size)) {
         return hdr.image_base;
     }
 
@@ -203,7 +200,7 @@ fn chooseBase(data: []const u8, hdr: Header) !u64 {
         serial.serialWrite("[PE] Error: image must be relocated but has no .reloc section\n");
         return error.CannotRelocate;
     }
-    if (PE_FALLBACK_BASE + size > USER_IMAGE_LIMIT) {
+    if (!address_space.imageFits(PE_FALLBACK_BASE, size)) {
         serial.serialWrite("[PE] Error: image too large for the user address range\n");
         return error.ImageTooLarge;
     }
@@ -220,7 +217,7 @@ fn mapHeaders(
     // GetModuleHandle-style tricks expect a valid DOS header at the base).
     const size = @min(@as(usize, hdr.headers_size), data.len);
     if (size == 0) return;
-    if (!addr_space.allocUserRange(base, size, vmm.PAGE_WRITE)) return error.OutOfMemory;
+    if (!addr_space.allocUserRange(base, size, vmm.PAGE_NX)) return error.OutOfMemory;
     try copyInto(addr_space, base, data[0..size]);
 }
 
@@ -241,10 +238,14 @@ fn mapSections(
 
         const mem_size = if (virt_size != 0) virt_size else raw_size;
         if (mem_size == 0) continue;
+        if (virt_addr >= hdr.image_size or mem_size > hdr.image_size - virt_addr) return error.InvalidPeHeader;
 
-        // Map every section writable: we have no per-page protection needs here
-        // and the import thunk patching writes into .idata/.rdata.
-        if (!addr_space.allocUserRange(base + virt_addr, mem_size, vmm.PAGE_WRITE)) {
+        // Import patching and relocations use the physical alias.
+        const executable = chars & SCN_MEM_EXECUTE != 0;
+        const writable = chars & SCN_MEM_WRITE != 0;
+        if (executable and writable) return error.InvalidPeHeader;
+        const flags: u64 = if (executable) 0 else if (writable) vmm.PAGE_WRITE | vmm.PAGE_NX else vmm.PAGE_NX;
+        if (!addr_space.allocUserRange(base + virt_addr, mem_size, flags)) {
             return error.OutOfMemory;
         }
 

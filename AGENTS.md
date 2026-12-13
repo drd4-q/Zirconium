@@ -73,7 +73,7 @@ Then boots QEMU headless:
 **No disk, no framebuffer, no `-d int`.** It reads serial, waits up to **45 s** for
 `[SCHED] preemptions=`, and writes everything to `serial_test.log`. It requires a positive
 preemption count, four `[FPU] OK` markers for tasks 2 and 3 (`int80` and `preemption`),
-and the following 10 raw substrings:
+the native buffer check `[MEM] OK native uaccess` and the following 10 raw substrings:
 
 `[BOOT] Kernel loaded`, `[BOOT] System init done`, `[MEM] Physical memory manager initialized`, `[APIC] Local APIC timer initialized`, `[SMP] AP CPU 1 online`, `[USER] Hello from Ring 3 (user space)!`, `[USER-NET] Created socket via sys_socket`, `[USER-NET] Connected to 10.0.2.2:80 via sys_connect`, `[USER-HEAP] malloc(64)+malloc(128) via SYS_BRK OK`, `[USER-HEAP] free + reuse OK`.
 
@@ -496,7 +496,12 @@ first 2 MiB page and the pages covering `__kernel_start` through
 `__exec_end` stay executable. `AddressSpace.create()` no longer
 ORs `PAGE_USER` into the inherited kernel PDPT/PD0 entries: doing so handed every task the
 entire low 64 GB as read/write user memory. User segments are mapped explicitly by the
-loaders and are executable (data segments too; a W^X split is not implemented).
+loaders. ELF PF_X and PE SCN_MEM_EXECUTE control execution. Both loaders
+reject writable executable sections. The stack, heap and writable data are
+NX. PE import thunks are RX. Initialize TEB and CRT fields through physical
+aliases before activating the new CR3. For syscall buffers, uaccess checks
+each 4 KiB leaf in the active address space. This includes write permission
+for output buffers even when the CPU would allow a supervisor write.
 `[BOOT] EFER NXE=on` proves the bit is live.
 
 **SMP:** `smp.init()` parses ACPI/MADT for LAPIC IDs, then INIT-SIPI-SIPI. SIPI delivery
@@ -542,9 +547,26 @@ Linux).
 **Linux ABI coverage:** `getdents64` works because directories open into a `.dir` FileDesc
 (`task.DirDesc` remembers path + cursor; `vfs.readdir` enumerates by path). `chdir`/`getcwd`
 hit the real VFS CWD. `sysinfo` fills totals from PMM/scheduler. `fcntl(F_DUPFD)` really
-duplicates. `pipe` and `pipe2` use the shared descriptor table. `poll`/`select` always
-return "ready", `mprotect` returns 0 (all pages already RW), `munmap` returns 0 (memory
-reclaimed on exit).
+duplicates. `pipe` and `pipe2` use the shared descriptor table. Linux poll and select
+check descriptor state and sleep between checks. The limit is MAX_FDS.
+ppoll and pselect6 support timeouts without temporary signal masks.
+Winsock select returns SOCKET_ERROR until its fd_set format is implemented.
+
+**User memory.** Anonymous mmap uses the first available span within the
+arena. File-backed and fixed mappings return ENOSYS. munmap releases
+frame references. mprotect preflights the full range before changing PTEs.
+Both operations return through a CR3 reload. Writable executable requests
+return EACCES. Software PTE bit 11 tracks PROT_NONE ownership while the
+user bit is clear. Bit 10 tracks MAP_SHARED. Fork retains a reference to
+each shared frame. FUTEX_WAIT and FUTEX_WAKE use a physical word address
+for shared mappings and an address-space key otherwise. The comparison
+and wait registration rely on the BSP scheduler. Waits support relative
+timeouts and signal interruption. Other futex operations return ENOSYS.
+
+Run `python3 tools/test_memory.py` against a production ISO with Zig and
+mtools. It checks PE startup, memory permissions, shared and private fork
+behavior, futex waits, poll/select and frame reclamation. Five ring-3 page
+faults are expected. Each must return to a working shell.
 
 **Pipes and redirection.** The BSP has 32 anonymous 4096-byte rings in
 `src/kernel/pipe.zig`. Writes of up to 4096 bytes wait for sufficient space.
@@ -575,7 +597,7 @@ After EOI or syscall dispatch, signals.finish handles exit redirects and
 delivers pending signals only to frames returning to ring 3. rt_sigreturn
 restores registers, FPU and mask from kernel snapshots (four nested handlers).
 The user context is informational. Callers without SA_RESTORER currently
-use a stub on the executable user stack. Revisit this before enabling stack NX.
+use a separate RX trampoline at MMAP_LIMIT just above the mmap arena.
 
 The shell treats all live user tasks as one foreground job. PS/2 Ctrl+C
 and COM1 byte 3 post SIGINT to that job. The timer samples at most one
@@ -597,7 +619,7 @@ stays blocked during that interval. Linux wait4 supports a specific PID or -1,
 WNOHANG and exit status. Resource usage is reported as zero.
 
 The lower-half page tables are private, including PDPT[1] for mmap and the
-128 KiB stack. Fork copies user 4 KiB frames eagerly because supervisor writes
+128 KiB stack. Fork copies private user 4 KiB frames eagerly because supervisor writes
 can bypass read-only PTEs with CR0.WP clear. Huge identity entries and supervisor
 leaves retain their original frame addresses and flags. Only the address space
 releases its stack. Copy physical frames and stage exec images under kernel CR3

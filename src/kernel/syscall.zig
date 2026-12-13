@@ -50,17 +50,8 @@ pub fn initKernelStack(rsp: u64) void {
 
 fn readUserStr(ptr: u64, max_len: usize) ?[256]u8 {
     var buf: [256]u8 = undefined;
-    const user_ptr: [*]const u8 = @ptrFromInt(ptr);
-    var i: usize = 0;
-    while (i < @min(max_len, 255)) : (i += 1) {
-        const ch = user_ptr[i];
-        if (ch == 0) {
-            buf[i] = 0;
-            return buf;
-        }
-        buf[i] = ch;
-    }
-    buf[255] = 0;
+    const str = @import("uaccess.zig").readCStr(ptr, buf[0 .. @min(max_len, 255) + 1]) orelse return null;
+    buf[str.len] = 0;
     return buf;
 }
 
@@ -173,7 +164,7 @@ fn nativeDispatch(frame: *isr_mod.InterruptFrame) void {
 
             const aligned_end = (new_brk + 0xFFF) & ~@as(u64, 0xFFF);
             if (aligned_end > t.heap_mapped) {
-                if (!as.allocUserRange(t.heap_mapped, aligned_end - t.heap_mapped, vmm.PAGE_WRITE)) {
+                if (!as.allocUserRange(t.heap_mapped, aligned_end - t.heap_mapped, vmm.PAGE_WRITE | vmm.PAGE_NX)) {
                     frame.rax = 0;
                     return;
                 }
@@ -307,7 +298,10 @@ fn nativeDispatch(frame: *isr_mod.InterruptFrame) void {
                 return;
             };
 
-            const user_ip: [*]const u8 = @ptrFromInt(ip_ptr);
+            const user_ip = @import("uaccess.zig").userSliceConst(ip_ptr, 4) orelse {
+                frame.rax = @bitCast(@as(isize, -14));
+                return;
+            };
             const dst_ip = [4]u8{ user_ip[0], user_ip[1], user_ip[2], user_ip[3] };
 
             if (!@import("../net/mod.zig").hasNic()) {
@@ -347,12 +341,14 @@ fn nativeDispatch(frame: *isr_mod.InterruptFrame) void {
                 return;
             };
 
+            const user_buf = @import("uaccess.zig").userSliceConst(buf_ptr, len) orelse {
+                frame.rax = @bitCast(@as(isize, -14));
+                return;
+            };
             if (conn.state != tcp.TcpState.established) {
-                frame.rax = @bitCast(@as(isize, -107)); // ENOTCONN
+                frame.rax = @bitCast(@as(isize, -107));
                 return;
             }
-
-            const user_buf: [*]const u8 = @ptrFromInt(buf_ptr);
             tcp.send(conn, user_buf[0..len]);
             frame.rax = len;
         },
@@ -383,7 +379,10 @@ fn nativeDispatch(frame: *isr_mod.InterruptFrame) void {
                 return;
             }
             scheduler.waitSocket(conn);
-            const user_buf: [*]u8 = @ptrFromInt(buf_ptr);
+            const user_buf = @import("uaccess.zig").userSlice(buf_ptr, max_len) orelse {
+                frame.rax = @bitCast(@as(isize, -14));
+                return;
+            };
             frame.rax = tcp.receive(conn, user_buf[0..max_len]);
         },
         else => {

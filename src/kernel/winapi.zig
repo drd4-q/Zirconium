@@ -263,7 +263,7 @@ pub fn unimplementedThunk() u64 {
 /// Map and fill the thunk page(s) in the target address space.
 pub fn installThunks(as: address_space.AddressSpace) !void {
     const bytes_needed = FUNC_COUNT * THUNK_SIZE;
-    if (!as.allocUserRange(task.WIN_THUNK_BASE, bytes_needed, vmm.PAGE_WRITE)) {
+    if (!as.allocUserRange(task.WIN_THUNK_BASE, bytes_needed, 0)) {
         return error.OutOfMemory;
     }
 
@@ -1001,8 +1001,7 @@ noinline fn dispatchGeneral(frame: *isr.InterruptFrame, t: *task.Task, f: Func) 
         },
         .setsockopt, .ioctlsocket => ret64(frame, 0),
         .getsockopt => ret64(frame, 0),
-        // Every descriptor is reported ready: our blocking reads poll anyway.
-        .select => ret64(frame, a1),
+        .select => ret64(frame, ~@as(u64, 0)), // SOCKET_ERROR until Winsock fd_sets are supported
 
         // ---- UCRT startup: table walkers and config setters are no-ops ----
         ._initterm, ._initterm_e, ._configure_narrow_argv, ._configure_wide_argv, ._initialize_narrow_environment, ._initialize_wide_environment, ._set_app_type, .__setusermatherr, ._configthreadlocale, ._lock_file, ._unlock_file, .raise, .setvbuf, .fflush, .fclose, .feof, .ferror, ._tzset, ._cexit => ret64(frame, 0),

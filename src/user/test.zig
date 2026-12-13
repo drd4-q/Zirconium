@@ -67,6 +67,9 @@ pub export fn _start() callconv(.c) noreturn {
     if (sock < 8) {
         write(1, "[USER-NET] Created socket via sys_socket\n");
         write(3, "[USER-NET] Created socket via sys_socket\n");
+        const fault: u64 = @bitCast(@as(i64, -14));
+        const ok = syscall3(1, 3, 0xa00000, 8) == fault and syscall3(2, 0, @intFromPtr(&_start), 1) == fault and syscall3(59, 0x50000000, 0, 0) == fault and syscall3(72, sock, 0x7fffffff, 2) == fault;
+        write(3, if (ok) "[MEM] OK native uaccess\n" else "[MEM] FAIL native uaccess\n");
         const ip = [_]u8{ 10, 0, 2, 2 };
         _ = connect(sock, &ip, 80);
         write(1, "[USER-NET] Connected to 10.0.2.2:80 via sys_connect\n");

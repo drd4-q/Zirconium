@@ -13,7 +13,6 @@ const address_space = @import("address_space.zig");
 const binfmt = @import("binfmt.zig");
 const winapi = @import("winapi.zig");
 const fdtable = @import("fdtable.zig");
-const uaccess = @import("uaccess.zig");
 const pmm = @import("pmm.zig");
 const vmm = @import("vmm.zig");
 const msr = @import("../arch/msr.zig");
@@ -83,7 +82,13 @@ pub fn setupWithArgs(t: *task.Task, data: []const u8, argline: []const u8, args:
     const stack_phys = pmm.allocPages(pages) orelse return error.OutOfMemory;
     @memset(@as([*]u8, @ptrFromInt(stack_phys))[0..task.USER_STACK_SIZE], 0);
     const stack_bottom = USER_STACK_TOP - task.USER_STACK_SIZE;
-    as.mapUserRange(stack_bottom, stack_phys, task.USER_STACK_SIZE, vmm.PAGE_WRITE);
+    as.mapUserRange(stack_bottom, stack_phys, task.USER_STACK_SIZE, vmm.PAGE_WRITE | vmm.PAGE_NX);
+    if (t.personality == .linux) {
+        const stub = @import("signals.zig").trampoline;
+        if (as.translate(stub) != null or !as.allocUserRange(stub, 4096, 0)) return error.InvalidElfHeader;
+        const code = [_]u8{ 0xb8, 15, 0, 0, 0, 0x0f, 0x05, 0x0f, 0x0b };
+        @memcpy(@as([*]u8, @ptrFromInt(as.translate(stub).?))[0..code.len], &code);
+    }
 
     const rsp = switch (t.personality) {
         .windows => try setupWindowsStack(t, as, stack_phys, argline),
@@ -328,8 +333,10 @@ fn setupWindowsStack(
     // Pointer) and friends before main(). Give it a zeroed TEB page plus a
     // zeroed TLS pointer array so those reads yield NULL instead of faulting.
     const teb = mmapAnon(t, 0x2000) orelse return error.OutOfMemory;
-    _ = uaccess.writeU64(teb + 0x30, teb + 0x1000); // ThreadLocalStoragePointer
-    _ = uaccess.writeU64(teb + 0x58, 0); // TlsSlots
+    // Loader runs under kernel CR3. Initialize the zero-filled pages
+    // through their physical aliases before the first user switch.
+    const teb_words: [*]u64 = @ptrFromInt(as.translate(teb).?);
+    teb_words[0x30 / 8] = teb + 0x1000;
     t.gs_base = teb;
 
     // CRT globals block: argc at +0, then the pointers/data UCRT's __p__*
@@ -339,16 +346,10 @@ fn setupWindowsStack(
     for (argline) |ch| {
         if (ch == ' ') argc += 1;
     }
-    _ = uaccess.writeU64(cb + 0, argc); // __p___argc
-    _ = uaccess.writeU64(cb + 8, 0); // __p___wargv
-    _ = uaccess.writeU64(cb + 16, 0); // __p__environ
-    _ = uaccess.writeU64(cb + 24, 0); // __p__wenviron
-    _ = uaccess.writeU64(cb + 32, 0); // __p__commode
-    _ = uaccess.writeU64(cb + 40, 0x8000); // __p__fmode = O_BINARY
-    _ = uaccess.writeU64(cb + 48, 0); // __daylight
-    _ = uaccess.writeU64(cb + 56, 0); // __timezone
-    _ = uaccess.writeU64(cb + 64, cb + 96); // __tzname -> ""
-    _ = uaccess.writeU16(cb + 96, 0);
+    const crt: [*]u64 = @ptrFromInt(as.translate(cb).?);
+    crt[0] = argc;
+    crt[40 / 8] = 0x8000; // O_BINARY
+    crt[64 / 8] = cb + 96; // __tzname points to an empty string
     t.crt_block = cb;
 
     b.alignDown(16);
@@ -374,7 +375,7 @@ pub fn mmapAnon(t: *task.Task, length: u64) ?u64 {
         return null;
     }
     const base = t.mmap_next;
-    if (!as.allocUserRange(base, size, vmm.PAGE_WRITE)) return null;
+    if (!as.allocUserRange(base, size, vmm.PAGE_WRITE | vmm.PAGE_NX)) return null;
     t.mmap_next = base + size;
     return base;
 }

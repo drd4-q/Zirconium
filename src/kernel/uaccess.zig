@@ -6,7 +6,13 @@
 //! a bad pointer from a program returns EFAULT instead of letting a program read
 //! or corrupt kernel memory through a kernel-mode access.
 
-const task = @import("task.zig");
+const AddressSpace = @import("address_space.zig").AddressSpace;
+
+fn mapped(addr: u64, len: u64, write: bool) bool {
+    if (len == 0) return true;
+    const space = AddressSpace{ .pml4_phys = @import("vmm.zig").getCurrentCr3() };
+    return space.userRange(addr, len, write);
+}
 
 /// Highest address a user program may pass us. Everything above the user stack
 /// belongs to the kernel identity map.
@@ -23,14 +29,14 @@ pub fn validRange(addr: u64, len: u64) bool {
 }
 
 pub fn userSlice(addr: u64, len: u64) ?[]u8 {
-    if (!validRange(addr, len)) return null;
+    if (!mapped(addr, len, true)) return null;
     if (len == 0) return &[_]u8{};
     const ptr: [*]u8 = @ptrFromInt(addr);
     return ptr[0..@intCast(len)];
 }
 
 pub fn userSliceConst(addr: u64, len: u64) ?[]const u8 {
-    if (!validRange(addr, len)) return null;
+    if (!mapped(addr, len, false)) return null;
     if (len == 0) return &[_]u8{};
     const ptr: [*]const u8 = @ptrFromInt(addr);
     return ptr[0..@intCast(len)];
@@ -42,7 +48,7 @@ pub fn readCStr(addr: u64, buf: []u8) ?[]const u8 {
     if (!validRange(addr, 1)) return null;
     var i: usize = 0;
     while (i < buf.len) : (i += 1) {
-        if (!validRange(addr + i, 1)) return null;
+        if ((i == 0 or (addr + i) & 4095 == 0) and !mapped(addr + i, 1, false)) return null;
         const p: [*]const u8 = @ptrFromInt(addr + i);
         const ch = p[0];
         if (ch == 0) return buf[0..i];
@@ -52,61 +58,46 @@ pub fn readCStr(addr: u64, buf: []u8) ?[]const u8 {
 }
 
 pub fn readU8(addr: u64) ?u8 {
-    if (!validRange(addr, 1)) return null;
-    const p: [*]const u8 = @ptrFromInt(addr);
-    return p[0];
+    if (!mapped(addr, 1, false)) return null;
+    return @as(*align(1) const u8, @ptrFromInt(addr)).*;
 }
 
 pub fn readU16(addr: u64) ?u16 {
-    if (!validRange(addr, 2)) return null;
-    const lo = readU8(addr) orelse return null;
-    const hi = readU8(addr + 1) orelse return null;
-    return @as(u16, lo) | (@as(u16, hi) << 8);
+    if (!mapped(addr, 2, false)) return null;
+    return @as(*align(1) const u16, @ptrFromInt(addr)).*;
 }
 
 pub fn readU32(addr: u64) ?u32 {
-    if (!validRange(addr, 4)) return null;
-    const lo = readU16(addr) orelse return null;
-    const hi = readU16(addr + 2) orelse return null;
-    return @as(u32, lo) | (@as(u32, hi) << 16);
+    if (!mapped(addr, 4, false)) return null;
+    return @as(*align(1) const u32, @ptrFromInt(addr)).*;
 }
 
 pub fn readU64(addr: u64) ?u64 {
-    if (!validRange(addr, 8)) return null;
-    const lo = readU32(addr) orelse return null;
-    const hi = readU32(addr + 4) orelse return null;
-    return @as(u64, lo) | (@as(u64, hi) << 32);
+    if (!mapped(addr, 8, false)) return null;
+    return @as(*align(1) const u64, @ptrFromInt(addr)).*;
 }
 
 pub fn writeU8(addr: u64, value: u8) bool {
-    if (!validRange(addr, 1)) return false;
-    const p: [*]u8 = @ptrFromInt(addr);
-    p[0] = value;
+    if (!mapped(addr, 1, true)) return false;
+    @as(*align(1) u8, @ptrFromInt(addr)).* = value;
     return true;
 }
 
 pub fn writeU16(addr: u64, value: u16) bool {
-    if (!validRange(addr, 2)) return false;
-    _ = writeU8(addr, @intCast(value & 0xFF));
-    _ = writeU8(addr + 1, @intCast((value >> 8) & 0xFF));
+    if (!mapped(addr, 2, true)) return false;
+    @as(*align(1) u16, @ptrFromInt(addr)).* = value;
     return true;
 }
 
 pub fn writeU32(addr: u64, value: u32) bool {
-    if (!validRange(addr, 4)) return false;
-    var i: u64 = 0;
-    while (i < 4) : (i += 1) {
-        _ = writeU8(addr + i, @intCast((value >> @intCast(i * 8)) & 0xFF));
-    }
+    if (!mapped(addr, 4, true)) return false;
+    @as(*align(1) u32, @ptrFromInt(addr)).* = value;
     return true;
 }
 
 pub fn writeU64(addr: u64, value: u64) bool {
-    if (!validRange(addr, 8)) return false;
-    var i: u64 = 0;
-    while (i < 8) : (i += 1) {
-        _ = writeU8(addr + i, @intCast((value >> @intCast(i * 8)) & 0xFF));
-    }
+    if (!mapped(addr, 8, true)) return false;
+    @as(*align(1) u64, @ptrFromInt(addr)).* = value;
     return true;
 }
 

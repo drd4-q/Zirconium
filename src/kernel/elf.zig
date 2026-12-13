@@ -148,6 +148,8 @@ pub fn load(addr_space: address_space.AddressSpace, data: []const u8) !binfmt.Lo
         if (ph.p_vaddr +% ph.p_memsz < ph.p_vaddr) return error.InvalidElfHeader;
         if (ph.p_memsz > MAX_SEGMENT_BYTES) return error.InvalidElfHeader;
 
+        if (ph.p_memsz == 0) continue;
+        if (ph.p_vaddr > 0x80000000 or !address_space.imageFits(ph.p_vaddr + bias, ph.p_memsz)) return error.InvalidElfHeader;
         try mapSegment(addr_space, data, ph, bias);
 
         const seg_end = ph.p_vaddr + bias + ph.p_memsz;
@@ -193,10 +195,8 @@ fn mapSegment(
 
     var flags: u64 = vmm.PAGE_USER;
     if (ph.p_flags & PF_W != 0) flags |= vmm.PAGE_WRITE;
-    // User segments are executable: EFER.NXE is now on and the kernel's identity
-    // map carries NX, but these pages are mapped explicitly and deliberately get
-    // no PAGE_NX.  Data segments are still executable too - a W^X split needs
-    // PF_X to be honoured per segment, which is follow-up work.
+    if (ph.p_flags & PF_X == 0) flags |= vmm.PAGE_NX;
+    if (flags & (vmm.PAGE_WRITE | vmm.PAGE_NX) == vmm.PAGE_WRITE) return error.InvalidElfHeader;
 
     var vaddr = page_start;
     while (vaddr < page_end) : (vaddr += 0x1000) {
@@ -211,7 +211,13 @@ fn mapSegment(
         };
 
         // A page shared with an earlier segment must gain the union of flags.
-        addr_space.mapUserPage(vaddr, phys, flags);
+        var merged = flags;
+        if (addr_space.userLeaf(vaddr)) |prior| {
+            merged |= prior & vmm.PAGE_WRITE;
+            if (prior & vmm.PAGE_NX == 0) merged &= ~vmm.PAGE_NX;
+            if (merged & (vmm.PAGE_WRITE | vmm.PAGE_NX) == vmm.PAGE_WRITE) return error.InvalidElfHeader;
+        }
+        addr_space.mapUserPage(vaddr, phys, merged);
 
         // Copy the file-backed part of this page, if any.
         const file_end = vstart + ph.p_filesz;

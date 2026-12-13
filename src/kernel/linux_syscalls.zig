@@ -149,9 +149,8 @@ pub fn dispatch(frame: *isr.InterruptFrame, t: *task.Task) void {
         SYS_fstat => ret(frame, sysFstat(t, a1, a2)),
         SYS_access, SYS_faccessat, SYS_faccessat2 => ret(frame, sysAccess(if (nr == SYS_access) a1 else a2)),
         SYS_brk => ret(frame, sysBrk(t, a1)),
-        SYS_mmap => ret(frame, sysMmap(t, a1, a2, a3)),
-        SYS_munmap => ret(frame, 0), // memory is reclaimed on exit
-        SYS_mprotect => ret(frame, 0), // all user pages are already RW
+        SYS_mmap => ret(frame, sysMmap(t, a2, a3, a4)),
+        SYS_munmap, SYS_mprotect => ret(frame, changePages(t, a1, a2, if (nr == SYS_mprotect) a3 else null)),
         SYS_ioctl => ret(frame, sysIoctl(t, a1, a2, a3)),
         SYS_fcntl => ret(frame, sysFcntl(t, a1, a2, a3)),
         SYS_dup => ret(frame, sysDup(t, a1)),
@@ -163,7 +162,8 @@ pub fn dispatch(frame: *isr.InterruptFrame, t: *task.Task) void {
             ret(frame, result);
         },
         SYS_pipe, SYS_pipe2 => ret(frame, fdtable.makePipe(t, a1, if (nr == SYS_pipe2) a2 else 0)),
-        SYS_poll, SYS_ppoll, SYS_select, SYS_pselect6 => ret(frame, 1),
+        SYS_poll, SYS_ppoll => ret(frame, sysPoll(t, a1, a2, a3, if (nr == SYS_ppoll) a4 else 0, nr == SYS_ppoll)),
+        SYS_select, SYS_pselect6 => ret(frame, sysSelect(t, a1, .{ a2, a3, a4 }, frame.r8, if (nr == SYS_pselect6) frame.r9 else 0, nr == SYS_pselect6)),
         SYS_getcwd => ret(frame, sysGetcwd(a1, a2)),
         SYS_chdir => ret(frame, sysChdir(a1)),
         SYS_gettimeofday => ret(frame, sysGettimeofday(a1, a2)),
@@ -176,7 +176,8 @@ pub fn dispatch(frame: *isr.InterruptFrame, t: *task.Task) void {
         SYS_rt_sigprocmask => ret(frame, signals.sigprocmask(t, a1, a2, a3, a4)),
         SYS_kill => ret(frame, signals.kill(@bitCast(@as(u32, @truncate(a1))), a2)),
         SYS_rt_sigreturn => signals.sigreturn(t, frame),
-        SYS_prlimit64, SYS_futex => ret(frame, 0),
+        SYS_prlimit64 => ret(frame, 0),
+        SYS_futex => ret(frame, sysFutex(t, a1, a2, a3, a4)),
         SYS_getpid, SYS_gettid, SYS_getpgrp, SYS_getpgid => ret(frame, @intCast(t.id + 1)),
         SYS_setpgid => ret(frame, 0),
         SYS_getuid, SYS_geteuid, SYS_getgid, SYS_getegid => ret(frame, 0),
@@ -437,7 +438,7 @@ fn sysBrk(t: *task.Task, new_brk: u64) isize {
 
     const aligned_end = (new_brk + 0xFFF) & ~@as(u64, 0xFFF);
     if (aligned_end > t.heap_mapped) {
-        if (!as.allocUserRange(t.heap_mapped, aligned_end - t.heap_mapped, vmm.PAGE_WRITE)) {
+        if (!as.allocUserRange(t.heap_mapped, aligned_end - t.heap_mapped, vmm.PAGE_WRITE | vmm.PAGE_NX)) {
             return @bitCast(t.heap_brk);
         }
         t.heap_mapped = aligned_end;
@@ -446,12 +447,162 @@ fn sysBrk(t: *task.Task, new_brk: u64) isize {
     return @bitCast(new_brk);
 }
 
-fn sysMmap(t: *task.Task, addr: u64, length: u64, prot: u64) isize {
-    _ = addr;
-    _ = prot;
-    if (length == 0) return EINVAL;
-    const base = @import("process.zig").mmapAnon(t, length) orelse return ENOMEM;
-    return @bitCast(base);
+const space_mod = @import("address_space.zig");
+
+fn protection(prot: u64) u64 {
+    if (prot == 0) return space_mod.inaccessible | vmm.PAGE_NX;
+    var flags = vmm.PAGE_USER;
+    if (prot & 2 != 0) flags |= vmm.PAGE_WRITE;
+    if (prot & 4 == 0) flags |= vmm.PAGE_NX;
+    return flags;
+}
+
+fn sysMmap(t: *task.Task, length: u64, prot: u64, flags: u64) isize {
+    if (length == 0 or prot > 7 or (flags & 3 != 1 and flags & 3 != 2)) return EINVAL;
+    if (prot & 6 == 6) return -13;
+    if (flags & 0x20 == 0 or flags & 0x100010 != 0) return ENOSYS;
+    if (length > task.MMAP_LIMIT - task.MMAP_BASE) return ENOMEM;
+    const size = (length + 4095) & ~@as(u64, 4095);
+    const space = t.address_space orelse return ENOMEM;
+    const base = space.findGap(task.MMAP_BASE, task.MMAP_LIMIT, size) orelse return ENOMEM;
+    var bits = protection(prot);
+    if (flags & 1 != 0) bits |= space_mod.shared;
+    if (!space.allocUserRange(base, size, bits)) return ENOMEM;
+    t.mmap_next = @max(t.mmap_next, base + size);
+    return @intCast(base);
+}
+
+fn changePages(t: *task.Task, addr: u64, len: u64, prot: ?u64) isize {
+    if (addr & 4095 != 0 or len == 0 or !uaccess.validRange(addr, len)) return EINVAL;
+    if (prot) |p| {
+        if (p > 7) return EINVAL;
+        if (p & 6 == 6) return -13;
+    }
+    const space = t.address_space orelse return ENOMEM;
+    return if (space.change(addr, len, if (prot) |p| protection(p) else null)) 0 else ENOMEM;
+}
+
+const hz: u64 = @import("config").timer_hz;
+fn ticksFor(sec: u64, frac: u64, scale: u64) u64 {
+    return @min((sec *| hz) +| ((frac *| hz +| (scale - 1)) / scale), 0x7fff_ffff_ffff_ffff);
+}
+
+fn sysFutex(t: *task.Task, addr: u64, op: u64, val: u64, timeout: u64) isize {
+    if (addr & 3 != 0) return EINVAL;
+    if (!uaccess.validRange(addr, 4)) return EFAULT;
+    const key = t.address_space.?.futexKey(addr, op & 128 != 0) orelse return EFAULT;
+    const word: u32 = @truncate(val);
+    switch (op & ~@as(u64, 128)) {
+        0 => {
+            var duration: ?u64 = null;
+            if (timeout != 0) {
+                const sec = uaccess.readU64(timeout) orelse return EFAULT;
+                const ns = uaccess.readU64(timeout + 8) orelse return EFAULT;
+                if (sec >> 63 != 0 or ns >= 1_000_000_000) return EINVAL;
+                duration = ticksFor(sec, ns, 1_000_000_000);
+            }
+            if (@atomicLoad(u32, @as(*const u32, @ptrFromInt(addr)), .seq_cst) != word) return -11;
+            if (duration == 0) return -110;
+            return scheduler.futexWait(key, duration);
+        },
+        1 => return if (word > 0x7fffffff) EINVAL else scheduler.futexWake(key, word),
+        else => return ENOSYS,
+    }
+}
+
+const PollFd = extern struct { fd: i32, events: u16, revents: u16 };
+const readable = 1;
+const writable = 4;
+const hangup = 16;
+const invalid = 32;
+
+fn readiness(t: *task.Task, fd: usize, requested: u16) u16 {
+    const desc = fdtable.get(t, fd) orelse return invalid;
+    var mask: u16 = 0;
+    switch (desc) {
+        .pipe => |end| {
+            const stream = end.stream;
+            if (end.writer) {
+                if (!stream.readable) mask |= 8;
+                if (stream.count < stream.data.len) mask |= writable;
+            } else {
+                if (stream.count != 0) mask |= readable;
+                if (!stream.writable) mask |= hangup;
+            }
+        },
+        .socket => |c| {
+            @import("../net/mod.zig").poll();
+            if (c.rx_ready) mask |= readable;
+            if (c.state == .established) mask |= writable else mask |= hangup;
+        },
+        .console, .serial => {
+            mask = writable;
+            if (@import("../drivers/keyboard.zig").hasKey()) mask |= readable;
+        },
+        .file => mask = readable | writable,
+        .dir, .snapshot => mask = readable,
+    }
+    return mask & (requested | hangup | 8);
+}
+
+fn durationAt(ptr: u64, scale: u64) error{ Fault, Invalid }!?u64 {
+    if (ptr == 0) return null;
+    const s = uaccess.readU64(ptr) orelse return error.Fault;
+    const frac = uaccess.readU64(ptr + 8) orelse return error.Fault;
+    if (s >> 63 != 0 or frac >= scale) return error.Invalid;
+    return ticksFor(s, frac, scale);
+}
+
+fn sysPoll(t: *task.Task, ptr: u64, n: u64, timeout: u64, mask: u64, ppoll: bool) isize {
+    if (mask != 0) return ENOSYS;
+    if (n > task.MAX_FDS) return EINVAL;
+    const bytes = uaccess.userSlice(ptr, n * 8) orelse return EFAULT;
+    const fds: [*]align(1) PollFd = @ptrCast(bytes.ptr);
+    const duration: ?u64 = if (ppoll) durationAt(timeout, 1_000_000_000) catch |e| return if (e == error.Fault) EFAULT else EINVAL else if (timeout & 0x80000000 != 0) null else ticksFor(0, timeout & 0xffffffff, 1000);
+    const start = timer.tickCount();
+    while (true) {
+        var count: isize = 0;
+        for (fds[0..n]) |*item| {
+            item.revents = if (item.fd < 0) 0 else readiness(t, @intCast(item.fd), item.events);
+            if (item.revents != 0) count += 1;
+        }
+        if (count != 0 or (duration != null and timer.tickCount() -% start >= duration.?)) return count;
+        if (scheduler.interrupted()) return -4;
+        scheduler.sleepMs(1);
+    }
+}
+
+fn sysSelect(t: *task.Task, n: u64, sets: [3]u64, timeout: u64, mask: u64, pselect: bool) isize {
+    if (n > task.MAX_FDS) return EINVAL;
+    if (mask != 0 and (uaccess.readU64(mask) orelse return EFAULT) != 0) return ENOSYS;
+    const duration = durationAt(timeout, if (pselect) 1_000_000_000 else 1_000_000) catch |e| return if (e == error.Fault) EFAULT else EINVAL;
+    var requested: [3]u64 = @splat(0);
+    for (sets, 0..) |ptr, i| {
+        if (ptr == 0 or n == 0) continue;
+        if (uaccess.userSlice(ptr, 8) == null) return EFAULT;
+        requested[i] = uaccess.readU64(ptr) orelse return EFAULT;
+    }
+    const start = timer.tickCount();
+    while (true) {
+        var result: [3]u64 = @splat(0);
+        for (0..n) |fd| {
+            const bit = @as(u64, 1) << @intCast(fd);
+            if ((requested[0] | requested[1] | requested[2]) & bit == 0) continue;
+            const ready = readiness(t, fd, readable | writable);
+            if (ready & invalid != 0) return EBADF;
+            if (ready & (readable | hangup | 8) != 0) result[0] |= requested[0] & bit;
+            if (ready & (writable | 8) != 0) result[1] |= requested[1] & bit;
+        }
+        const count = @as(isize, @popCount(result[0])) + @popCount(result[1]);
+        if (count != 0 or (duration != null and timer.tickCount() -% start >= duration.?)) {
+            for (sets, 0..) |ptr, i| {
+                if (ptr != 0 and n != 0 and !uaccess.writeU64(ptr, result[i])) return EFAULT;
+            }
+            return count;
+        }
+        if (scheduler.interrupted()) return -4;
+        scheduler.sleepMs(1);
+    }
 }
 
 fn sysAccess(path_ptr: u64) isize {
