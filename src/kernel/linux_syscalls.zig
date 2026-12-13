@@ -52,6 +52,10 @@ const SYS_socket: u64 = 41;
 const SYS_connect: u64 = 42;
 const SYS_sendto: u64 = 44;
 const SYS_recvfrom: u64 = 45;
+const SYS_clone: u64 = 56;
+const SYS_fork: u64 = 57;
+const SYS_vfork: u64 = 58;
+const SYS_wait4: u64 = 61;
 const SYS_execve: u64 = 59;
 const SYS_exit: u64 = 60;
 const SYS_uname: u64 = 63;
@@ -161,7 +165,7 @@ pub fn dispatch(frame: *isr.InterruptFrame, t: *task.Task) void {
         SYS_arch_prctl => ret(frame, sysArchPrctl(t, a1, a2)),
         SYS_set_tid_address, SYS_set_robust_list, SYS_rseq, SYS_sigaltstack => ret(frame, @intCast(t.id + 1)),
         SYS_rt_sigaction, SYS_rt_sigprocmask, SYS_prlimit64, SYS_futex => ret(frame, 0),
-        SYS_getpid, SYS_gettid, SYS_getppid, SYS_getpgrp, SYS_getpgid => ret(frame, @intCast(t.id + 1)),
+        SYS_getpid, SYS_gettid, SYS_getpgrp, SYS_getpgid => ret(frame, @intCast(t.id + 1)),
         SYS_setpgid => ret(frame, 0),
         SYS_getuid, SYS_geteuid, SYS_getgid, SYS_getegid => ret(frame, 0),
         SYS_uname => ret(frame, sysUname(a1)),
@@ -178,9 +182,17 @@ pub fn dispatch(frame: *isr.InterruptFrame, t: *task.Task) void {
             ret(frame, fdtable.read(t, @intCast(a1), buf));
         },
         SYS_getdents64 => ret(frame, sysGetdents64(t, a1, a2, a3)),
+        SYS_getppid => ret(frame, @max(t.parent_id + 1, 1)),
+        SYS_fork => scheduler.fork(frame, 0, false),
+        SYS_vfork => scheduler.fork(frame, 0, true),
+        SYS_clone => switch (a1) {
+            17 => scheduler.fork(frame, a2, false), // SIGCHLD
+            0x4111 => scheduler.fork(frame, a2, true), // VM | VFORK | SIGCHLD
+            else => ret(frame, EINVAL),
+        },
+        SYS_wait4 => wait4(frame, t, @bitCast(@as(u32, @truncate(a1))), a2, a3, a4),
         SYS_execve => ret(frame, sysExecve(frame, t, a1, a2, a3)),
         SYS_exit, SYS_exit_group => {
-            _ = a4;
             @import("process.zig").exitCurrent(@intCast(a1 & 0xFF));
         },
         else => {
@@ -673,20 +685,20 @@ fn sysExecve(frame: *isr.InterruptFrame, t: *task.Task, path_ptr: u64, argv_ptr:
     var argline_buf: [512]u8 = undefined;
     var argline_len: usize = 0;
 
+    var argv: [16][]const u8 = undefined;
+    var argc: usize = 0;
     if (argv_ptr != 0) {
-        var arg_idx: usize = 0;
-        while (arg_idx < 16) : (arg_idx += 1) {
-            const ptr = uaccess.readU64(argv_ptr + arg_idx * 8) orelse break;
+        while (true) : (argc += 1) {
+            const ptr = uaccess.readU64(argv_ptr +% (argc * 8)) orelse return EFAULT;
             if (ptr == 0) break;
-            var str_buf: [128]u8 = undefined;
-            const str = uaccess.readCStr(ptr, &str_buf) orelse break;
-            if (argline_len > 0 and argline_len < argline_buf.len) {
+            if (argc == argv.len or argline_len >= argline_buf.len) return -7; // E2BIG
+            if (argc != 0) {
                 argline_buf[argline_len] = ' ';
                 argline_len += 1;
             }
-            const copy_n = @min(str.len, argline_buf.len - argline_len);
-            @memcpy(argline_buf[argline_len..][0..copy_n], str[0..copy_n]);
-            argline_len += copy_n;
+            const str = uaccess.readCStr(ptr, argline_buf[argline_len..]) orelse return -7;
+            argv[argc] = str;
+            argline_len += str.len;
         }
     }
 
@@ -695,38 +707,19 @@ fn sysExecve(frame: *isr.InterruptFrame, t: *task.Task, path_ptr: u64, argv_ptr:
     const binfmt = @import("binfmt.zig");
     const process = @import("process.zig");
 
+    // User ELF mappings can shadow the physical loader buffers.
+    vmm.loadCr3(scheduler.kernel_cr3);
+    defer t.address_space.?.switchTo();
     const file = binfmt.readFile(path) catch return ENOENT;
     defer binfmt.freeFile(file);
 
-    const old_as = t.address_space;
-    const old_stack_phys = t.user_stack_phys;
-    const old_stack_pages = t.user_stack_pages;
-
-    t.address_space = null;
-    t.user_stack_phys = 0;
-    t.user_stack_pages = 0;
-
-    process.setup(t, file, argline) catch |err| {
-        t.address_space = old_as;
-        t.user_stack_phys = old_stack_phys;
-        t.user_stack_pages = old_stack_pages;
+    process.setupWithArgs(t, file, argline, if (argc == 0) null else argv[0..argc]) catch |err| {
         return switch (err) {
             error.OutOfMemory => ENOMEM,
             error.UnknownFormat, error.UnsupportedMachine, error.UnsupportedElfType, error.InvalidElfHeader => -8, // ENOEXEC
             else => -8,
         };
     };
-
-    if (old_stack_phys != 0) {
-        pmm.freePages(old_stack_phys, if (old_stack_pages != 0) old_stack_pages else task.USER_STACK_SIZE / 4096);
-    }
-    if (old_as) |as| {
-        as.destroy();
-    }
-
-    if (t.address_space) |new_as| {
-        new_as.switchTo();
-    }
 
     frame.rip = t.saved_state.rip;
     frame.rsp = t.saved_state.rsp;
@@ -737,9 +730,28 @@ fn sysExecve(frame: *isr.InterruptFrame, t: *task.Task, path_ptr: u64, argv_ptr:
     t.fpu_state = task.initial_fpu_state;
     frame.fpuState().* = t.fpu_state;
 
-    if (t.personality == .linux and t.fs_base != 0) {
-        msr.setFsBase(t.fs_base);
-    }
+    if (t.personality == .windows) msr.setGsBase(t.gs_base);
 
     return 0;
+}
+
+fn wait4(frame: *isr.InterruptFrame, parent: *task.Task, pid: i32, status: u64, options: u64, usage: u64) void {
+    var runnable: ?*task.Task = null;
+    for (scheduler.tasks[0..scheduler.task_count]) |*child| {
+        if (child.parent_id != scheduler.current_task) continue;
+        const id: i32 = @intCast(child.id + 1);
+        if (pid != -1 and pid != id) continue;
+        if (child.state != .finished) {
+            if (child.state == .ready) runnable = child;
+            continue;
+        }
+        if (usage != 0) @memset(uaccess.userSlice(usage, 144) orelse return ret(frame, EFAULT), 0);
+        const code: u32 = @bitCast(child.exit_code);
+        if (status != 0 and !uaccess.writeU32(status, (code & 255) << 8)) return ret(frame, EFAULT);
+        child.parent_id = -1;
+        return ret(frame, id);
+    }
+    const child = runnable orelse return ret(frame, -10);
+    if (options & 1 != 0) return ret(frame, 0);
+    scheduler.retryWait(frame, parent, child);
 }

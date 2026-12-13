@@ -464,7 +464,7 @@ image into `Task.fpu_state` and installs the incoming one before returning. Nati
 copies the live image. A successful `exec` or Linux `execve` installs a fresh image with FCW
 `0x037f` and MXCSR `0x1f80`. This is eager x87/SSE switching. Keep AVX disabled.
 The self-test spinner uses a private ELF stack so its snapshots stay separate from task 3
-while the normal user stack still uses a shared page directory.
+and each task now also owns its normal user stack page tables.
 
 **Win32 thunk stack:** the 16 KiB task stack includes the 688-byte assembly entry area.
 Win32 calls run on the BSP with interrupts masked. Large string and formatting buffers
@@ -525,8 +525,29 @@ Linux).
 hit the real VFS CWD. `sysinfo` fills totals from PMM/scheduler. `fcntl(F_DUPFD)` really
 duplicates. `pipe`/`pipe2` return ENOSYS honestly. Fake-but-harmless: `poll`/`select` always
 return "ready", `mprotect` returns 0 (all pages already RW), `munmap` returns 0 (memory
-reclaimed on exit). **`fork`/`vfork`/`clone` are NOT implemented for this personality** — musl
-`system()` and busybox `sh` hang on the first external command (see TODO "Foreign binaries").
+reclaimed on exit).
+
+**Process creation:** Native and Linux fork save the live GPR and FPU state and
+return through the child first. Linux uses slot + 1 for PIDs. Linux clone supports
+SIGCHLD (17) and CLONE_VM | CLONE_VFORK | SIGCHLD (0x4111). Other flags return
+EINVAL. A vfork child borrows the address space until exec or exit. The parent
+stays blocked during that interval. Linux wait4 supports a specific PID or -1,
+WNOHANG and exit status. Resource usage is reported as zero.
+
+The lower-half page tables are private, including PDPT[1] for mmap and the
+128 KiB stack. Fork copies user 4 KiB frames eagerly because supervisor writes
+can bypass read-only PTEs with CR0.WP clear. Huge identity entries and supervisor
+leaves retain their original frame addresses and flags. Only the address space
+releases its stack. Copy physical frames and stage exec images under kernel CR3
+because a user ELF mapping can shadow a physical buffer at the same address.
+Release the loader buffer before switching to the selected user CR3.
+
+Run `python3 tools/test_fork.py` against a production ISO with Zig and mtools.
+It boots a temporary FAT16 disk, runs BusyBox `sh -c "ls; echo ok"` and checks
+stack isolation, vfork sharing, failed execve and wait status with a static ELF.
+The probe alternates a valid executable and an invalid file. FAT16 must invalidate
+the cached cluster when reopening a file, even when the cached offset is zero.
+The test also compares PMM free pages before and after repeated probe runs.
 
 **Win32 coverage:** console I/O goes through fdtable, files through VFS handles; environment
 via `system/env.zig`. PE tasks get a fake TEB (GS_BASE → zeroed pages; CRT startup reads
@@ -547,8 +568,7 @@ and results through the FPU image below the thunk frame. Real-app status (TODO):
   instruction (LSTAR → `syscall_entry_64`, used by the `.linux` personality). Args:
   `rax`=number, `rdi/rsi/rdx`. Native numbers live in `src/kernel/syscall.zig`. Implemented:
   write=1 (fd 1–2 → VGA, 3 → serial), read=2 (fd 0 → keyboard), sleep=10, time=11, brk=12,
-  fork=57 (COW clone — but forked children are never scheduled under the cooperative
-  scheduler, so fork+exec doesn't complete yet), exec=59 (ELF **or** PE from a VFS path),
+  fork=57, exec=59 (ELF **or** PE from a VFS path),
   exit=60, waitpid=61, socket/connect/send/recv=70–73. `SYS_OPEN=3`/`SYS_CLOSE=4` exist in
   the enum but return ENOSYS (-38); unknown numbers are rejected via `isKnownNative`
   (ENOSYS + serial log) instead of tripping `@enumFromInt` UB.

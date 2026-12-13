@@ -46,11 +46,19 @@ pub const SetupError = error{
 /// register/stack state. `argline` is the raw command line (program name first),
 /// used for argv and GetCommandLine.
 pub fn setup(t: *task.Task, data: []const u8, argline: []const u8) !void {
+    return setupWithArgs(t, data, argline, null);
+}
+
+/// execve has an argument vector already. Keep whitespace and empty arguments.
+pub fn setupWithArgs(t: *task.Task, data: []const u8, argline: []const u8, args: ?[]const []const u8) !void {
     const as = address_space.AddressSpace.create() orelse return error.OutOfMemory;
+    const old = t.address_space;
+    const saved = .{ t.entry_point, t.personality, t.heap_brk, t.heap_mapped, t.mmap_next, t.heap_free_head, t.cmdline_a, t.cmdline_w, t.gs_base, t.crt_block };
     t.address_space = as;
     errdefer {
         as.destroy();
-        t.address_space = null;
+        t.address_space = old;
+        t.entry_point, t.personality, t.heap_brk, t.heap_mapped, t.mmap_next, t.heap_free_head, t.cmdline_a, t.cmdline_w, t.gs_base, t.crt_block = saved;
     }
 
     const image = try binfmt.load(as, data);
@@ -74,18 +82,23 @@ pub fn setup(t: *task.Task, data: []const u8, argline: []const u8) !void {
     const pages = task.USER_STACK_SIZE / 4096;
     const stack_phys = pmm.allocPages(pages) orelse return error.OutOfMemory;
     @memset(@as([*]u8, @ptrFromInt(stack_phys))[0..task.USER_STACK_SIZE], 0);
-    t.user_stack_phys = stack_phys;
-    t.user_stack_pages = pages;
     const stack_bottom = USER_STACK_TOP - task.USER_STACK_SIZE;
     as.mapUserRange(stack_bottom, stack_phys, task.USER_STACK_SIZE, vmm.PAGE_WRITE);
 
-    fdtable.initStdio(t);
-
     const rsp = switch (t.personality) {
         .windows => try setupWindowsStack(t, as, stack_phys, argline),
-        else => try setupSysVStack(as, stack_phys, image, argline),
+        else => try setupSysVStack(as, stack_phys, image, argline, args),
     };
 
+    if (old) |previous| {
+        // The exec caller is on kernel CR3 until it releases the file buffer.
+        if (t.borrowed_space) {
+            scheduler.tasks[@intCast(t.parent_id)].state = .ready;
+            t.borrowed_space = false;
+        } else previous.destroy();
+    } else fdtable.initStdio(t);
+    t.fs_base = 0;
+    msr.setFsBase(0);
     t.saved_state = .{};
     t.saved_state.rip = image.entry;
     t.saved_state.rsp = rsp;
@@ -160,9 +173,17 @@ fn splitArgs(line: []const u8, out: *[MAX_ARGS][]const u8) usize {
     while (i < line.len and count < MAX_ARGS) {
         while (i < line.len and line[i] == ' ') : (i += 1) {}
         if (i >= line.len) break;
+        const delimiter = switch (line[i]) {
+            '"', 39 => |quote| blk: {
+                i += 1;
+                break :blk quote;
+            },
+            else => @as(u8, ' '),
+        };
         const start = i;
-        while (i < line.len and line[i] != ' ') : (i += 1) {}
+        while (i < line.len and line[i] != delimiter) : (i += 1) {}
         out[count] = line[start..i];
+        if (i < line.len) i += 1;
         count += 1;
     }
     return count;
@@ -180,6 +201,7 @@ fn setupSysVStack(
     stack_phys: u64,
     image: binfmt.LoadedImage,
     argline: []const u8,
+    args: ?[]const []const u8,
 ) !u64 {
     _ = as;
     var b = StackBuilder{ .phys_base = stack_phys, .sp = USER_STACK_TOP };
@@ -188,7 +210,11 @@ fn setupSysVStack(
     b.sp -= 64;
 
     var argv_slices: [MAX_ARGS][]const u8 = undefined;
-    var argc = splitArgs(argline, &argv_slices);
+    var argc = if (args) |argv| blk: {
+        if (argv.len > MAX_ARGS) return error.ArgsTooLong;
+        @memcpy(argv_slices[0..argv.len], argv);
+        break :blk argv.len;
+    } else splitArgs(argline, &argv_slices);
     if (argc == 0) {
         argv_slices[0] = "program";
         argc = 1;
@@ -377,7 +403,8 @@ pub fn exitCurrent(code: i32) void {
         vga.setColor(.white, .black);
     }
 
-    serial.serialWrite("\n[PROC] Process exited with code ");
+    const native = idx_signed >= 0 and scheduler.tasks[@intCast(idx_signed)].personality == .native;
+    serial.serialWrite(if (native) "\n[USER] Process exited with code " else "\n[PROC] Process exited with code ");
     serial.serialWriteDec(@as(u64, @intCast(@as(u32, @bitCast(code)))));
     serial.serialWrite("\n");
 
@@ -389,15 +416,12 @@ pub fn exitCurrent(code: i32) void {
         const idx: usize = @intCast(idx_signed);
         const t = &scheduler.tasks[idx];
         fdtable.closeAll(t);
-        if (t.user_stack_phys != 0) {
-            const pages = if (t.user_stack_pages != 0) t.user_stack_pages else task.USER_STACK_SIZE / 4096;
-            pmm.freePages(t.user_stack_phys, pages);
-            t.user_stack_phys = 0;
-            t.user_stack_pages = 0;
+        if (!t.borrowed_space) {
+            if (t.address_space) |as| as.destroy();
         }
-        if (t.address_space) |as| {
-            as.destroy();
-            t.address_space = null;
+        t.address_space = null;
+        for (scheduler.tasks[0..scheduler.task_count]) |*child| {
+            if (child.parent_id == idx_signed) child.parent_id = -1;
         }
     }
 

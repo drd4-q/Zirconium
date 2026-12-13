@@ -7,7 +7,6 @@ const isr_mod = @import("../arch/isr.zig");
 const scheduler = @import("scheduler.zig");
 const task = @import("task.zig");
 const fdtable = @import("fdtable.zig");
-const address_space = @import("address_space.zig");
 const pmm = @import("pmm.zig");
 const vmm = @import("vmm.zig");
 const kb = @import("../drivers/keyboard.zig");
@@ -38,13 +37,12 @@ fn isKnownNative(nr: u64) bool {
     // field list with parallel name/value arrays, and `std.enums` is the one
     // spelling that works with both toolchains.
     inline for (std.enums.values(SyscallNumber)) |v| {
-        if (nr == @intFromEnum(v)) return true;
+        if (nr == @backingInt(v)) return true;
     }
     return false;
 }
 
 var kernel_rsp: u64 = 0;
-extern fn sys_exit_return() callconv(.c) noreturn;
 
 pub fn initKernelStack(rsp: u64) void {
     kernel_rsp = rsp;
@@ -108,7 +106,7 @@ fn nativeDispatch(frame: *isr_mod.InterruptFrame) void {
         frame.rax = @bitCast(@as(isize, -38)); // ENOSYS
         return;
     }
-    const num: SyscallNumber = @enumFromInt(frame.rax);
+    const num: SyscallNumber = @fromBackingInt(@intCast(frame.rax));
 
     switch (num) {
         .SYS_WRITE => {
@@ -237,121 +235,8 @@ fn nativeDispatch(frame: *isr_mod.InterruptFrame) void {
             t.heap_brk = new_brk;
             frame.rax = new_brk;
         },
-        .SYS_EXIT => {
-            const exit_code = frame.rdi;
-            // Mark current task as finished and store exit code
-            if (scheduler.current_task >= 0) {
-                const idx: usize = @intCast(scheduler.current_task);
-                scheduler.tasks[idx].state = .finished;
-                scheduler.tasks[idx].exit_code = @bitCast(@as(u32, @truncate(exit_code)));
-
-                // Wake up parent if it's waiting via waitpid
-                const parent_id = scheduler.tasks[idx].parent_id;
-                if (parent_id >= 0) {
-                    const parent: usize = @intCast(parent_id);
-                    if (scheduler.tasks[parent].state == .blocked) {
-                        scheduler.tasks[parent].state = .ready;
-                    }
-                }
-            }
-            vga.setColor(.yellow, .black);
-            vga.write("\n[USER] Process exited with code ");
-            vga.writeDec(exit_code);
-            vga.write("\n");
-            vga.setColor(.white, .black);
-
-            serial.serialWrite("\n[USER] Process exited with code ");
-            serial.serialWriteDec(exit_code);
-            serial.serialWrite("\n");
-
-            // Switch back to kernel address space and return to scheduler
-            vmm.loadCr3(scheduler.kernel_cr3);
-
-            // Reclaim the process's user-space resources now that we are back
-            // on the kernel page tables. Without this, every `user`/`exec` run
-            // leaked the address space, stack and PMM pages forever and filled
-            // MAX_TASKS after ~13 invocations.
-            if (scheduler.current_task >= 0) {
-                const idx: usize = @intCast(scheduler.current_task);
-                const t = &scheduler.tasks[idx];
-                if (t.user_stack_phys != 0) {
-                    pmm.freePages(t.user_stack_phys, task.USER_STACK_SIZE / 4096);
-                    t.user_stack_phys = 0;
-                }
-                if (t.address_space) |as| {
-                    as.destroy();
-                    t.address_space = null;
-                }
-            }
-
-            sys_exit_return();
-        },
-        .SYS_FORK => {
-            const current_idx = scheduler.current_task;
-            if (current_idx < 0) {
-                frame.rax = @bitCast(@as(isize, -1));
-                return;
-            }
-            const parent = &scheduler.tasks[@intCast(current_idx)];
-
-            if (scheduler.task_count >= task.MAX_TASKS) {
-                frame.rax = @bitCast(@as(isize, -11)); // EAGAIN
-                return;
-            }
-
-            // Clone address space
-            const parent_as = parent.address_space orelse {
-                frame.rax = @bitCast(@as(isize, -1));
-                return;
-            };
-            const child_as = parent_as.cloneUserSpace() orelse {
-                frame.rax = @bitCast(@as(isize, -12)); // ENOMEM
-                return;
-            };
-
-            // Allocate child user stack
-            const child_stack_phys = pmm.allocPages(task.USER_STACK_SIZE / 4096) orelse {
-                child_as.destroy();
-                frame.rax = @bitCast(@as(isize, -12));
-                return;
-            };
-
-            // Map child user stack
-            const user_stack_virt = address_space.USER_STACK_TOP - task.USER_STACK_SIZE;
-            child_as.mapUserRange(user_stack_virt, child_stack_phys, task.USER_STACK_SIZE, vmm.PAGE_WRITE | vmm.PAGE_USER);
-
-            // Copy parent stack contents to child via physical addresses
-            const parent_stack_phys = parent.user_stack_phys;
-            const parent_stack_ptr: [*]const u8 = @ptrFromInt(parent_stack_phys);
-            const child_stack_ptr: [*]u8 = @ptrFromInt(child_stack_phys);
-            @memcpy(child_stack_ptr[0..task.USER_STACK_SIZE], parent_stack_ptr[0..task.USER_STACK_SIZE]);
-
-            // Create child task
-            const child_idx = scheduler.task_count;
-            const child = &scheduler.tasks[child_idx];
-            child.* = .{};
-            child.id = @intCast(child_idx);
-            child.state = .ready;
-            child.task_type = .user;
-            child.entry_point = parent.entry_point;
-            child.time_slice = 10;
-            child.address_space = child_as;
-            child.user_stack_phys = child_stack_phys;
-            child.parent_id = @intCast(parent.id);
-
-            // Inherit the live register state at entry to fork.
-            scheduler.saveFrameToState(frame, child);
-            child.saved_state.rax = 0; // child gets 0
-
-            scheduler.task_count += 1;
-
-            serial.serialWrite("[SYSCALL] fork: child pid=");
-            serial.serialWriteDec(child.id);
-            serial.serialWrite("\n");
-
-            // Parent gets child PID
-            frame.rax = child.id;
-        },
+        .SYS_EXIT => @import("process.zig").exitCurrent(@bitCast(@as(u32, @truncate(frame.rdi)))),
+        .SYS_FORK => scheduler.fork(frame, 0, false),
         .SYS_EXEC => {
             const path_ptr = frame.rdi;
             const maybe_path = readUserStr(path_ptr, 255);
@@ -380,6 +265,9 @@ fn nativeDispatch(frame: *isr_mod.InterruptFrame) void {
             const binfmt = @import("binfmt.zig");
             const process = @import("process.zig");
 
+            // User ELF mappings can shadow the physical loader buffers.
+            vmm.loadCr3(scheduler.kernel_cr3);
+            defer t.address_space.?.switchTo();
             const file = binfmt.readFile(path_slice) catch |err| {
                 serial.serialWrite("[SYSCALL] exec: file not found: ");
                 serial.serialWrite(@errorName(err));
@@ -389,39 +277,16 @@ fn nativeDispatch(frame: *isr_mod.InterruptFrame) void {
             };
             defer binfmt.freeFile(file);
 
-            const old_as = t.address_space;
-            const old_stack_phys = t.user_stack_phys;
-            const old_stack_pages = t.user_stack_pages;
-
-            t.address_space = null;
-            t.user_stack_phys = 0;
-            t.user_stack_pages = 0;
-
             process.setup(t, file, path_slice) catch |err| {
                 serial.serialWrite("[SYSCALL] exec: setup failed: ");
                 serial.serialWrite(@errorName(err));
                 serial.serialWrite("\n");
-                t.address_space = old_as;
-                t.user_stack_phys = old_stack_phys;
-                t.user_stack_pages = old_stack_pages;
                 frame.rax = switch (err) {
                     error.OutOfMemory => @bitCast(@as(isize, -12)), // ENOMEM
                     else => @bitCast(@as(isize, -8)), // ENOEXEC
                 };
                 return;
             };
-
-            // Free old resources
-            if (old_stack_phys != 0) {
-                pmm.freePages(old_stack_phys, if (old_stack_pages != 0) old_stack_pages else task.USER_STACK_SIZE / 4096);
-            }
-            if (old_as) |as| {
-                as.destroy();
-            }
-
-            if (t.address_space) |new_as| {
-                new_as.switchTo();
-            }
 
             frame.rip = t.saved_state.rip;
             frame.rsp = t.saved_state.rsp;
@@ -465,6 +330,7 @@ fn nativeDispatch(frame: *isr_mod.InterruptFrame) void {
             if (found >= 0) {
                 // Return child PID; exit_code stored in rax of the child's exit
                 frame.rax = scheduler.tasks[@intCast(found)].id;
+                scheduler.tasks[@intCast(found)].parent_id = -1;
             } else {
                 // No finished child found
                 frame.rax = @bitCast(@as(isize, -1)); // ECHILD
@@ -537,7 +403,6 @@ fn nativeDispatch(frame: *isr_mod.InterruptFrame) void {
             } else {
                 frame.rax = @bitCast(@as(isize, -111)); // ECONNREFUSED / timeout
             }
-
         },
         .SYS_SEND => {
             // rdi = sockfd, rsi = buf_ptr, rdx = len

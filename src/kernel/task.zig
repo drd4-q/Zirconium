@@ -100,13 +100,12 @@ pub const Task = struct {
     task_type: TaskType = .kernel,
     personality: Personality = .native,
     kernel_stack: [KERNEL_STACK_SIZE]u8 align(16) = @splat(0),
-    user_stack_phys: u64 = 0,
-    user_stack_pages: usize = 0,
     entry_point: u64 = 0,
     saved_state: SavedState = .{},
     fpu_state: FpuState align(16) = initial_fpu_state,
     time_slice: u64 = 0,
     address_space: ?@import("address_space.zig").AddressSpace = null,
+    borrowed_space: bool = false, // vfork until exec or exit
     parent_id: i32 = -1,
     exit_code: i32 = 0,
     heap_brk: u64 = 0, // current user heap break (0 = not yet initialized)

@@ -8,7 +8,7 @@
 - VFS layer + ramfs (ls, cat, touch, mkdir, rm, write, cd, mount)
 - Shell with table-driven command dispatch: help, clear, calc, clock, ping, get/wget, dillo (web browser), net, ps, mem, reboot, uptime, matrix, fib, lua, user, exec, save, mouse, set/unset/env, echo ($VAR expansion), dhcp, arpcache, nslookup, resolution, ls, cat, cp, hexdump, touch, mkdir, rm, write, cd, mount, df, mkfs, smp, cpuinfo, usb/lsusb, gui, nano
 - GDT with ring 0+3 segments, IDT (256 entries + INT 0x80 DPL3), PIC, TSS
-- Syscall interface (INT 0x80): write, read, sleep, time, exit, exec, waitpid, fork (COW), socket/connect/send/recv (70–73)
+- Syscall interface (INT 0x80): write, read, sleep, time, exit, exec, waitpid, fork, socket/connect/send/recv (70–73)
 - ELF loader, ring 3 context switch via iretq, address spaces per process
 - Lua interpreter (lexer, parser, AST, VM, API) — compiled and working
 - Keyboard flush support for clean input between programs
@@ -16,7 +16,7 @@
 - Framebuffer support (Multiboot FBFLAG, CP437 bitmap font); **24bpp and 32bpp LFB accepted**, `[FB] ...` serial diagnostics on every boot; the DRM model (EDID, connector, CRTC, fbdev) around it, `drm` command
 - Scrollback buffer (512 lines, VGA text mode + framebuffer)
 - Environment variables (`src/system/env.zig`): `set/unset/env`, `$KEY` expansion on the shell command line, exposed to PE programs via GetEnvironmentVariableA/GetEnvironmentStringsW
-- Copy-on-write fork (ref-counted pages, page-fault write handler in VMM)
+- Private process tables and eager copies of user pages on fork
 - Socket API for user-space (8 per-task TCP slots; exercised by the embedded ring-3 test binary)
 - SMP bring-up (ACPI/MADT + AP trampoline at 0x8000, INIT-SIPI-SIPI; `[SMP] AP CPU 1 online`)
 - APIC initialized at boot (IPIs/EOI for SMP; LAPIC timer masked — the PIT alone drives the 100 Hz tick; an unmasked periodic LAPIC timer on the PIT's vector 32 doubled every tick)
@@ -102,7 +102,7 @@
 - [x] Kernel heap allocator (kmalloc/kfree/krealloc, free-list with coalescing)
 - [x] User-space heap allocator (malloc/free via SYS_BRK=12; user-side free-list allocator in `src/user/heap.zig`)
 - [ ] Shared memory between processes
-- [x] Copy-on-write fork (ref-counted pages, COW write-fault handler in `vmm.handlePageFault`)
+- [x] Reference counts and COW fault handler in `vmm.handlePageFault`
 
 ### Process management
 - [x] Scheduler with kernel + user tasks
@@ -110,11 +110,11 @@
 - [x] Address spaces per process
 - [x] exec syscall (load and run ELF binary from VFS path)
 - [x] waitpid syscall (check for finished children, non-blocking)
-- [x] fork syscall (clone task + address space; COW page sharing via `cloneUserSpace`)
+- [x] fork syscall (clone task + address space; private user pages via `cloneUserSpace`)
 - [x] exit with status propagation to parent (SYS_EXIT stores task.exit_code + wakes blocked parent; waitpid returns child PID)
 - [ ] Signals (SIGTERM, SIGKILL, etc.)
 - [ ] Process groups / sessions
-- [ ] Forked children are never scheduled (cooperative runAll/runTask model) — needed before fork+exec actually works
+- [x] Schedule fork children through the live interrupt frame and resume their parents
 
 ### Foreign binaries
 - [x] binfmt dispatch: ELF64 static/static-PIE → `.linux`, PE32+ console → `.windows`
@@ -124,7 +124,8 @@
 - [x] Win32 environment fully wired (GetEnvironmentVariableA / GetEnvironmentStringsW → system/env.zig)
 - [x] UCRT subset for real PE binaries: startup no-ops (_initterm/_configure_*_argv/_set_app_type...), __p__* globals via per-task crt_block, __acrt_iob_func + stdio on pseudo-FILE*, printf engine with MSVC va_list (__stdio_common_vfprintf/vsprintf), string/memory/wcs basics, _open/_read/_write/_close on VFS fds, WinSock 2 (WSAStartup/socket/connect/send/recv/htons/inet_addr...)
 - [x] Real-app matrix (`tools/fetch_apps.py` → samples/apps → disk.img): busybox ✓, uutils coreutils ✓ (`ls --version`, 14 MB Rust ELF), jq.exe loads+starts (crashes late-CRT — needs more UCRT), curl.exe/rg.exe hit remaining unimplemented imports, fastfetch = glibc-dynamic honestly rejected
-- [ ] fork/vfork/clone for the Linux personality (busybox sh needs it — `sh script` hangs at first external command)
+- [x] Linux fork, vfork, process clone and wait4. Verify BusyBox sh with `python3 tools/test_fork.py`.
+- [ ] Linux thread clone, additional clone flags and process group waits
 - [ ] Second-spawn race: a spawn right after another task's exit occasionally hangs inside file read (REGS show kernel spin, IF=0, rep-movs-sized RCX); single spawns and some sequences work — needs virtio/kalloc trace
 - [ ] xHCI downstream hub/hotplug: root-port `usb-kbd`/`usb-tablet` enumeration and interrupt/bulk paths now work on QEMU; internal USB2 hubs and reconnect events still need full traversal/teardown
 - [ ] Real time-of-day clock feeding gettimeofday/clock_gettime/_time64 (currently PIT ticks since boot)
@@ -204,20 +205,13 @@
 - [ ] Write-combining MTRR for the LFB (`rdmsr 0xFE`, set `0x200`/`0x201` like GRUB's
       `grub_vbe_enable_mtrr`) — the biggest win for GUI/redraw bandwidth on real hardware.
 
-### Found by the kernel audit, not yet fixed
-- [ ] `fork` cannot work as written: `address_space.cloneUserSpace` deep-copies every
-      inherited identity map (entry.S maps 64 GB as 2 MB pages), so one `SYS_FORK` asks
-      for ~64 GB and always fails with ENOMEM. It must copy the *entries* for the shared
-      supervisor huge pages, not their payload. AGENTS.md previously blamed the
-      cooperative scheduler — that is not the reason. It also `incRef`s kernel leaves that
-      `destroy()` never revisits, so every fork permanently leaks kernel page refs.
+### Kernel audit findings
+- [x] Fork copies supervisor huge entries verbatim and leaves kernel reference counts unchanged.
 - [ ] `uaccess` is called before the task's CR3 is active in `process.setup` /
       `setupWindowsStack`, so the PE TEB/CRT writes land on kernel-visible physical memory
       instead of the task's freshly mapped pages. Needs writes through the target address
       space (as `pe.zig` does) or a switch/restore around init.
-- [ ] The user stack (0x7FFE_0000) is mapped through the *shared kernel* PD, and exit
-      frees the frames without clearing the PT entries, leaving them user-writable
-      through a page table shared with the kernel and every other task.
+- [x] The address space owns its stack mappings and releases them on teardown.
 - [x] Preserve x87, MXCSR and XMM0–XMM15 on kernel entry and ring-3 task switches. Native fork
       inherits the live image. Successful exec and execve reset it. The boot self-test checks
       INT 0x80 and timer preemption for both ring-3 tasks.
@@ -228,8 +222,9 @@
       through `uaccess` and cap the length.
 - [ ] `readUserStr` dereferences an unvalidated user pointer and its `?` return can never
       be null, making the caller's EFAULT branch unreachable.
-- [ ] `exec` failure leaks the 128 KB user stack (`setup`'s errdefer never clears
-      `user_stack_phys`).
+- [x] Failed exec releases the new image and stack and restores the previous task state.
+- [x] Invalidate FAT16 cluster position on open so a failed exec of a short file
+      cannot substitute its contents for the next executable.
 - [ ] xHCI CRCR.CSZ is still 0 and `writeMmio64` still writes low dword first. Linux
       writes high-then-low and reports the ring size; both are needed before real-hardware
       bring-up, and CSZ must be validated against QEMU in the same change.

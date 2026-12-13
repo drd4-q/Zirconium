@@ -70,8 +70,6 @@ fn prepareUserStack(t: *task.Task, entry_vaddr: u64) bool {
         port.serialWrite("[SCHED] Failed to allocate user stack\n");
         return false;
     };
-    t.user_stack_phys = user_stack_phys;
-    t.user_stack_pages = pages;
 
     const user_stack_virt = address_space.USER_STACK_TOP - task.USER_STACK_SIZE;
     addr_space.mapUserRange(user_stack_virt, user_stack_phys, task.USER_STACK_SIZE, vmm.PAGE_WRITE);
@@ -91,7 +89,7 @@ fn prepareUserStack(t: *task.Task, entry_vaddr: u64) bool {
 fn newUserTaskSlot() ?*task.Task {
     var slot: usize = 0;
     while (slot < task_count) : (slot += 1) {
-        if (tasks[slot].state == .finished) {
+        if (tasks[slot].state == .finished and tasks[slot].parent_id < 0) {
             const t = &tasks[slot];
             t.* = .{};
             t.id = @intCast(slot);
@@ -110,6 +108,55 @@ fn newUserTaskSlot() ?*task.Task {
     t.time_slice = TIME_SLICE;
     task_count += 1;
     return t;
+}
+
+/// Both syscall entry paths return via the same iret frame. Run the
+/// child first and leave the parent at the instruction following fork.
+pub fn fork(frame: *isr.InterruptFrame, stack: u64, borrow: bool) void {
+    const parent = &tasks[@intCast(current_task)];
+    const space = parent.address_space orelse {
+        frame.rax = @bitCast(@as(i64, -1));
+        return;
+    };
+    const child = newUserTaskSlot() orelse {
+        frame.rax = @bitCast(@as(i64, -11));
+        return;
+    };
+    child.address_space = if (borrow) space else space.cloneUserSpace() orelse {
+        child.state = .finished;
+        frame.rax = @bitCast(@as(i64, -12));
+        return;
+    };
+    child.borrowed_space = borrow;
+    child.parent_id = current_task;
+    child.personality = parent.personality;
+    child.entry_point = parent.entry_point;
+    child.heap_brk = parent.heap_brk;
+    child.heap_mapped = parent.heap_mapped;
+    child.mmap_next = parent.mmap_next;
+    child.heap_free_head = parent.heap_free_head;
+    child.fs_base = parent.fs_base;
+    child.gs_base = parent.gs_base;
+    child.console_tty = parent.console_tty;
+    child.fds = parent.fds;
+    saveFrameToState(frame, child);
+    child.saved_state.rax = 0;
+    if (stack != 0) child.saved_state.rsp = stack;
+    frame.rax = child.id + @as(u32, @intFromBool(parent.personality == .linux));
+    saveFrameToState(frame, parent);
+    parent.state = if (borrow) .blocked else .ready;
+    port.serialWrite("[SCHED] fork child=");
+    port.serialWriteDec(frame.rax);
+    port.serialWrite("\n");
+    switchToTaskInFrame(frame, child.id);
+}
+
+pub fn retryWait(frame: *isr.InterruptFrame, parent: *task.Task, child: *task.Task) void {
+    // Re-enter the two-byte x86 syscall with its original arguments.
+    frame.rip -= 2;
+    saveFrameToState(frame, parent);
+    parent.state = .blocked;
+    switchToTaskInFrame(frame, child.id);
 }
 
 fn registerUser(t: *task.Task, entry_vaddr: u64, label: []const u8) ?u32 {
@@ -345,7 +392,7 @@ fn jumpToUser(t: *task.Task) void {
 
     // A Linux task expects the FS_BASE it set through arch_prctl; restore it
     // here so a task resumed after another task ran still finds its TLS.
-    if (t.personality == .linux and t.fs_base != 0) {
+    if (t.personality == .linux) {
         @import("../arch/msr.zig").setFsBase(t.fs_base);
     }
     // Windows tasks get their fake TEB through GS.
@@ -436,7 +483,7 @@ pub fn activateTask(t: *task.Task) void {
     gdt.setRsp0(kstack_top);
     @import("../arch/syscall64.zig").setKernelStack(kstack_top);
 
-    if (t.personality == .linux and t.fs_base != 0) {
+    if (t.personality == .linux) {
         @import("../arch/msr.zig").setFsBase(t.fs_base);
     }
     if (t.personality == .windows and t.gs_base != 0) {

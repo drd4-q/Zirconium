@@ -635,6 +635,9 @@ fn fat16Open(fs: *vfs.FileSystem, path: []const u8, flags: vfs.OpenFlags) ?*vfs.
 
     const idx = existing_idx orelse (free_idx orelse return null);
 
+    // A reused slot may still point at another file's first cluster.
+    // Offset zero alone cannot distinguish the two chains.
+    file_cache[idx].cur_valid = false;
     if (existing_idx) |_| {
         // Refresh metadata and increment reference count
         file_cache[idx].first_cluster = entry.?.first_cluster_low;
@@ -1080,7 +1083,7 @@ fn formatLayout(dev: *blockdev.BlockDevice) ?FormatLayout {
     return null;
 }
 
-pub fn checkFormat(dev: *blockdev.BlockDevice) error{Mounted, ReadOnly, UnsupportedGeometry}!void {
+pub fn checkFormat(dev: *blockdev.BlockDevice) error{ Mounted, ReadOnly, UnsupportedGeometry }!void {
     const partition = @import("partition.zig");
     if (partition.overlapsMount(dev)) return error.Mounted;
     if (dev.read_only) return error.ReadOnly;
@@ -1091,7 +1094,7 @@ pub fn checkFormat(dev: *blockdev.BlockDevice) error{Mounted, ReadOnly, Unsuppor
 }
 
 /// Write an empty FAT16 volume to the selected extent. Mounting is done at boot.
-pub fn format(dev: *blockdev.BlockDevice) error{Mounted, ReadOnly, UnsupportedGeometry, WriteFailed, FlushFailed}!void {
+pub fn format(dev: *blockdev.BlockDevice) error{ Mounted, ReadOnly, UnsupportedGeometry, WriteFailed, FlushFailed }!void {
     try checkFormat(dev);
     const layout = formatLayout(dev) orelse return error.UnsupportedGeometry;
     const total_sectors = blockdev.totalSectors(dev);
@@ -1177,7 +1180,6 @@ pub fn format(dev: *blockdev.BlockDevice) error{Mounted, ReadOnly, UnsupportedGe
     serial.serialWrite(", fat=");
     serial.serialWriteDec(fat_size);
     serial.serialWrite(" sectors)\n");
-
 }
 
 /// Count free clusters by walking FAT#0 (one sector read per 256 entries).

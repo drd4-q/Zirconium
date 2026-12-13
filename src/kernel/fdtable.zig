@@ -54,6 +54,18 @@ pub fn get(t: *task.Task, fd: usize) ?task.FileDesc {
 
 pub fn close(t: *task.Task, fd: usize) bool {
     const desc = get(t, fd) orelse return false;
+    t.fds[fd] = null;
+    // Fork shares the underlying open description until its final close.
+    const scheduler = @import("scheduler.zig");
+    if (desc == .file or desc == .socket) {
+        for (scheduler.tasks[0..scheduler.task_count]) |*owner| {
+            for (owner.fds) |slot| {
+                const other = slot orelse continue;
+                if (desc == .file and other == .file and desc.file == other.file) return true;
+                if (desc == .socket and other == .socket and desc.socket == other.socket) return true;
+            }
+        }
+    }
     switch (desc) {
         .file => |h| vfs.close(h),
         .socket => |c| @import("../net/tcp.zig").disconnect(c),
@@ -62,7 +74,6 @@ pub fn close(t: *task.Task, fd: usize) bool {
         .dir => {},
         else => {},
     }
-    t.fds[fd] = null;
     return true;
 }
 
