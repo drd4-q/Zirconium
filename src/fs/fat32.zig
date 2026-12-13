@@ -38,23 +38,25 @@ const ResolvedPath = struct {
     name: []const u8,
 };
 
-var fat_dev: ?*blockdev.BlockDevice = null;
+const Volume = struct {
+    fat_dev: ?*blockdev.BlockDevice = null,
+    bytes_per_sector: u32 = SECTOR_SIZE,
+    sectors_per_cluster: u32 = 0,
+    reserved_sectors: u32 = 0,
+    num_fats: u32 = 0,
+    fat_size_sectors: u32 = 0,
+    total_sectors: u64 = 0,
+    fat_start_sector: u64 = 0,
+    data_start_sector: u64 = 0,
+    root_cluster: u32 = 0,
+    cluster_count: u32 = 0,
+    next_alloc_hint: u32 = 2,
+    volume_label: [VOLUME_LABEL_LEN]u8 = @splat(' '),
+};
+var volume: Volume = .{};
 var fs_mounted: bool = false;
 var mount_point_buf: [64]u8 = undefined;
 var mount_point_len: usize = 0;
-
-var bytes_per_sector: u32 = SECTOR_SIZE;
-var sectors_per_cluster: u32 = 0;
-var reserved_sectors: u32 = 0;
-var num_fats: u32 = 0;
-var fat_size_sectors: u32 = 0;
-var total_sectors: u64 = 0;
-var fat_start_sector: u64 = 0;
-var data_start_sector: u64 = 0;
-var root_cluster: u32 = 0;
-var cluster_count: u32 = 0;
-var next_alloc_hint: u32 = 2;
-var volume_label: [VOLUME_LABEL_LEN]u8 = @splat(' ');
 
 var file_cache: [MAX_FAT32_FILES]FileInfo = @splat(.{});
 var file_count: usize = 0;
@@ -86,57 +88,57 @@ fn writeU32(buf: []u8, off: usize, value: u32) void {
 }
 
 fn readSector(sector: u64, buf: *[SECTOR_SIZE]u8) bool {
-    const dev = fat_dev orelse return false;
+    const dev = volume.fat_dev orelse return false;
     return blockdev.readSectors(dev, sector, 1, buf);
 }
 
 fn writeSector(sector: u64, buf: *const [SECTOR_SIZE]u8) bool {
-    const dev = fat_dev orelse return false;
+    const dev = volume.fat_dev orelse return false;
     return blockdev.writeSectors(dev, sector, 1, buf);
 }
 
 fn clusterToSector(cluster: u32) u64 {
-    return data_start_sector + @as(u64, cluster - 2) * sectors_per_cluster;
+    return volume.data_start_sector + @as(u64, cluster - 2) * volume.sectors_per_cluster;
 }
 
 fn parseBootSector(buf: *const [SECTOR_SIZE]u8) bool {
     if (buf[510] != 0x55 or buf[511] != 0xAA) return false;
 
-    bytes_per_sector = readU16(buf, 11);
-    sectors_per_cluster = buf[13];
-    reserved_sectors = readU16(buf, 14);
-    num_fats = buf[16];
+    volume.bytes_per_sector = readU16(buf, 11);
+    volume.sectors_per_cluster = buf[13];
+    volume.reserved_sectors = readU16(buf, 14);
+    volume.num_fats = buf[16];
     const root_entries = readU16(buf, 17);
     const total16 = readU16(buf, 19);
     const fat_size16 = readU16(buf, 22);
-    fat_size_sectors = readU32(buf, 36);
-    total_sectors = if (total16 != 0) total16 else readU32(buf, 32);
-    root_cluster = readU32(buf, 44);
-    volume_label = buf[71..82].*;
+    volume.fat_size_sectors = readU32(buf, 36);
+    volume.total_sectors = if (total16 != 0) total16 else readU32(buf, 32);
+    volume.root_cluster = readU32(buf, 44);
+    volume.volume_label = buf[71..82].*;
 
     // FAT32 has no fixed root directory and normally has zero root entries.
-    if (bytes_per_sector != SECTOR_SIZE or sectors_per_cluster == 0 or
-        reserved_sectors == 0 or num_fats == 0 or num_fats > 4 or root_entries != 0 or
-        total16 != 0 or fat_size16 != 0 or fat_size_sectors == 0 or
-        total_sectors == 0 or root_cluster < 2 or sectors_per_cluster > 128 or
-        (sectors_per_cluster & (sectors_per_cluster - 1)) != 0)
+    if (volume.bytes_per_sector != SECTOR_SIZE or volume.sectors_per_cluster == 0 or
+        volume.reserved_sectors == 0 or volume.num_fats == 0 or volume.num_fats > 4 or root_entries != 0 or
+        total16 != 0 or fat_size16 != 0 or volume.fat_size_sectors == 0 or
+        volume.total_sectors == 0 or volume.root_cluster < 2 or volume.sectors_per_cluster > 128 or
+        (volume.sectors_per_cluster & (volume.sectors_per_cluster - 1)) != 0)
     {
         return false;
     }
 
-    fat_start_sector = reserved_sectors;
-    data_start_sector = fat_start_sector + @as(u64, num_fats) * fat_size_sectors;
-    if (data_start_sector >= total_sectors) return false;
-    cluster_count = @intCast((total_sectors - data_start_sector) / sectors_per_cluster);
-    if (cluster_count < 65525 or cluster_count > 0x0FFFFFEF) return false;
-    if (root_cluster >= cluster_count + 2) return false;
+    volume.fat_start_sector = volume.reserved_sectors;
+    volume.data_start_sector = volume.fat_start_sector + @as(u64, volume.num_fats) * volume.fat_size_sectors;
+    if (volume.data_start_sector >= volume.total_sectors) return false;
+    volume.cluster_count = @intCast((volume.total_sectors - volume.data_start_sector) / volume.sectors_per_cluster);
+    if (volume.cluster_count < 65525 or volume.cluster_count > 0x0FFFFFEF) return false;
+    if (volume.root_cluster >= volume.cluster_count + 2) return false;
     return true;
 }
 
 fn fatEntry(cluster: u32) ?u32 {
-    if (cluster < 2 or cluster >= cluster_count + 2) return null;
+    if (cluster < 2 or cluster >= volume.cluster_count + 2) return null;
     const offset = @as(u64, cluster) * 4;
-    const sector = fat_start_sector + offset / SECTOR_SIZE;
+    const sector = volume.fat_start_sector + offset / SECTOR_SIZE;
     const within: usize = @intCast(offset % SECTOR_SIZE);
     var buf: [SECTOR_SIZE]u8 = undefined;
     if (!readSector(sector, &buf)) return null;
@@ -144,16 +146,16 @@ fn fatEntry(cluster: u32) ?u32 {
 }
 
 fn writeFatEntry(cluster: u32, value: u32) bool {
-    if (cluster < 2 or cluster >= cluster_count + 2) return false;
+    if (cluster < 2 or cluster >= volume.cluster_count + 2) return false;
     const offset = @as(u64, cluster) * 4;
-    const sector = fat_start_sector + offset / SECTOR_SIZE;
+    const sector = volume.fat_start_sector + offset / SECTOR_SIZE;
     const within: usize = @intCast(offset % SECTOR_SIZE);
     var copy: u32 = 0;
-    while (copy < num_fats) : (copy += 1) {
+    while (copy < volume.num_fats) : (copy += 1) {
         var buf: [SECTOR_SIZE]u8 = undefined;
-        if (!readSector(sector + @as(u64, copy) * fat_size_sectors, &buf)) return false;
+        if (!readSector(sector + @as(u64, copy) * volume.fat_size_sectors, &buf)) return false;
         writeU32(&buf, within, value & FAT32_MASK);
-        if (!writeSector(sector + @as(u64, copy) * fat_size_sectors, &buf)) return false;
+        if (!writeSector(sector + @as(u64, copy) * volume.fat_size_sectors, &buf)) return false;
     }
     return true;
 }
@@ -161,7 +163,7 @@ fn writeFatEntry(cluster: u32, value: u32) bool {
 fn zeroCluster(cluster: u32) bool {
     var zero: [SECTOR_SIZE]u8 = @splat(0);
     var sector: u32 = 0;
-    while (sector < sectors_per_cluster) : (sector += 1) {
+    while (sector < volume.sectors_per_cluster) : (sector += 1) {
         if (!writeSector(clusterToSector(cluster) + sector, &zero)) return false;
     }
     return true;
@@ -169,16 +171,16 @@ fn zeroCluster(cluster: u32) bool {
 
 fn nextCluster(cluster: u32) ?u32 {
     const value = fatEntry(cluster) orelse return null;
-    if (value < 2 or value >= cluster_count + 2 or value >= 0x0FFFFFF8) return null;
+    if (value < 2 or value >= volume.cluster_count + 2 or value >= 0x0FFFFFF8) return null;
     return value;
 }
 
 fn allocateCluster() ?u32 {
-    if (next_alloc_hint < 2) next_alloc_hint = 2;
-    var candidate = next_alloc_hint;
+    if (volume.next_alloc_hint < 2) volume.next_alloc_hint = 2;
+    var candidate = volume.next_alloc_hint;
     var scanned: u32 = 0;
-    const limit = cluster_count + 2;
-    while (scanned < cluster_count) : (scanned += 1) {
+    const limit = volume.cluster_count + 2;
+    while (scanned < volume.cluster_count) : (scanned += 1) {
         if (candidate >= limit) candidate = 2;
         if ((fatEntry(candidate) orelse return null) == 0) {
             if (!writeFatEntry(candidate, FAT32_EOC)) return null;
@@ -186,8 +188,8 @@ fn allocateCluster() ?u32 {
                 _ = writeFatEntry(candidate, 0);
                 return null;
             }
-            next_alloc_hint = candidate + 1;
-            if (next_alloc_hint >= limit) next_alloc_hint = 2;
+            volume.next_alloc_hint = candidate + 1;
+            if (volume.next_alloc_hint >= limit) volume.next_alloc_hint = 2;
             return candidate;
         }
         candidate += 1;
@@ -198,7 +200,7 @@ fn allocateCluster() ?u32 {
 fn freeChain(first: u32) void {
     var current = first;
     var guard: u32 = 0;
-    while (current >= 2 and current < 0x0FFFFFF8 and guard < cluster_count + 2) : (guard += 1) {
+    while (current >= 2 and current < 0x0FFFFFF8 and guard < volume.cluster_count + 2) : (guard += 1) {
         const next = fatEntry(current);
         _ = writeFatEntry(current, 0);
         current = next orelse 0;
@@ -279,8 +281,8 @@ fn namesEqual(left: []const u8, right: []const u8) bool {
 
 fn isLogVolume() bool {
     var len: usize = 0;
-    while (len < volume_label.len and volume_label[len] != ' ' and volume_label[len] != 0) : (len += 1) {}
-    return namesEqual(volume_label[0..len], "ZLOG");
+    while (len < volume.volume_label.len and volume.volume_label[len] != ' ' and volume.volume_label[len] != 0) : (len += 1) {}
+    return namesEqual(volume.volume_label[0..len], "ZLOG");
 }
 
 fn validShortChar(ch: u8) bool {
@@ -324,7 +326,7 @@ const DirCursor = struct {
         if (self.offset == SECTOR_SIZE) {
             self.offset = 0;
             self.sector_in_cluster += 1;
-            if (self.sector_in_cluster == sectors_per_cluster) {
+            if (self.sector_in_cluster == volume.sectors_per_cluster) {
                 self.sector_in_cluster = 0;
                 const link = fatEntry(self.cluster) orelse return error.Io;
                 if (link >= 0x0ffffff8) {
@@ -340,7 +342,7 @@ const DirCursor = struct {
                 }
             }
         }
-        if (self.cluster < 2 or self.cluster >= cluster_count + 2) return error.Io;
+        if (self.cluster < 2 or self.cluster >= volume.cluster_count + 2) return error.Io;
         const sector = clusterToSector(self.cluster) + self.sector_in_cluster;
         if (self.offset == 0 and !readSector(sector, &self.buf)) return error.Io;
         const offset = self.offset;
@@ -536,12 +538,12 @@ fn makeDirEntry(cluster: u32, parent: u32, dotdot: bool) RawEntry {
 fn initDirCluster(cluster: u32, parent: u32) bool {
     var zero: [SECTOR_SIZE]u8 = @splat(0);
     var s: u32 = 1;
-    while (s < sectors_per_cluster) : (s += 1) {
+    while (s < volume.sectors_per_cluster) : (s += 1) {
         if (!writeSector(clusterToSector(cluster) + s, &zero)) return false;
     }
     var first: [SECTOR_SIZE]u8 = @splat(0);
     const dot = makeDirEntry(cluster, parent, false);
-    const dotdot = makeDirEntry(cluster, if (parent == root_cluster) 0 else parent, true);
+    const dotdot = makeDirEntry(cluster, if (parent == volume.root_cluster) 0 else parent, true);
     @memcpy(first[0..32], &dot);
     @memcpy(first[32..64], &dotdot);
     return writeSector(clusterToSector(cluster), &first);
@@ -549,7 +551,7 @@ fn initDirCluster(cluster: u32, parent: u32) bool {
 
 fn resolvePath(path: []const u8) ?ResolvedPath {
     if (path.len < 1 or path[0] != '/') return null;
-    var dir_cluster = root_cluster;
+    var dir_cluster = volume.root_cluster;
     var start: usize = 1;
     while (start < path.len) {
         var end = start;
@@ -564,7 +566,7 @@ fn resolvePath(path: []const u8) ?ResolvedPath {
         const entry = findInDir(dir_cluster, component) orelse return null;
         if (entryAttr(&entry) & ATTR_DIRECTORY == 0) return null;
         const child = entryFirst(&entry);
-        if (child < 2 or child >= cluster_count + 2) return null;
+        if (child < 2 or child >= volume.cluster_count + 2) return null;
         dir_cluster = child;
         start = end + 1;
     }
@@ -674,7 +676,7 @@ fn fat32Read(fs: *vfs.FileSystem, handle: *vfs.FileHandle, buf: []u8) usize {
     const remaining = fi.file_size - @as(u32, @intCast(handle.offset));
     var wanted: usize = @intCast(remaining);
     if (wanted > buf.len) wanted = buf.len;
-    const cluster_size = @as(u64, sectors_per_cluster) * SECTOR_SIZE;
+    const cluster_size = @as(u64, volume.sectors_per_cluster) * SECTOR_SIZE;
     var pos = handle.offset;
     var written: usize = 0;
     while (written < wanted) {
@@ -706,7 +708,7 @@ fn fat32Write(fs: *vfs.FileSystem, handle: *vfs.FileHandle, buf: []const u8) usi
         fi.first_cluster = first;
         new_file = true;
     }
-    const cluster_size = @as(u64, sectors_per_cluster) * SECTOR_SIZE;
+    const cluster_size = @as(u64, volume.sectors_per_cluster) * SECTOR_SIZE;
     var pos = handle.offset;
     var written: usize = 0;
     while (written < buf.len) {
@@ -741,7 +743,7 @@ fn fat32Write(fs: *vfs.FileSystem, handle: *vfs.FileHandle, buf: []const u8) usi
 
 fn fat32Readdir(fs: *vfs.FileSystem, path: []const u8, entries: []vfs.DirEntry) usize {
     _ = fs;
-    var dir_cluster = root_cluster;
+    var dir_cluster = volume.root_cluster;
     if (path.len > 1) {
         const resolved = resolvePath(path) orelse return 0;
         const entry = findInDir(resolved.dir_cluster, resolved.name) orelse return 0;
@@ -764,6 +766,10 @@ fn fat32Readdir(fs: *vfs.FileSystem, path: []const u8, entries: []vfs.DirEntry) 
 
 fn fat32Mkdir(fs: *vfs.FileSystem, path: []const u8) bool {
     _ = fs;
+    return makeDirectory(path);
+}
+
+fn makeDirectory(path: []const u8) bool {
     const parent = resolvePath(path) orelse return false;
     if ((lookup(parent.dir_cluster, parent.name) catch return false) != null) return false;
     const cluster = allocateCluster() orelse return false;
@@ -795,7 +801,7 @@ fn fat32Unlink(fs: *vfs.FileSystem, path: []const u8) bool {
 
 fn fat32Stat(fs: *vfs.FileSystem, path: []const u8) ?vfs.StatInfo {
     _ = fs;
-    if (path.len == 0 or (path.len == 1 and path[0] == '/')) return .{ .file_type = .directory, .size = 0, .inode = root_cluster };
+    if (path.len == 0 or (path.len == 1 and path[0] == '/')) return .{ .file_type = .directory, .size = 0, .inode = volume.root_cluster };
     const resolved = resolvePath(path) orelse return null;
     const entry = findInDir(resolved.dir_cluster, resolved.name) orelse return null;
     return .{
@@ -819,7 +825,7 @@ fn fat32Truncate(fs: *vfs.FileSystem, handle: *vfs.FileHandle, size: u64) bool {
         return updateFileEntry(fi);
     }
 
-    const cluster_size = @as(u64, sectors_per_cluster) * SECTOR_SIZE;
+    const cluster_size = @as(u64, volume.sectors_per_cluster) * SECTOR_SIZE;
     const wanted: u32 = @intCast((size + cluster_size - 1) / cluster_size);
     if (fi.first_cluster == 0) {
         var previous: u32 = 0;
@@ -886,7 +892,7 @@ fn mountFs(fs_name: []const u8, mount_point: []const u8) bool {
     fs.mount_point_len = @min(mount_point.len, fs.mount_point.len);
     if (!vfs.mount("fat32", mount_point, &fs)) return false;
     fs_mounted = true;
-    if (fat_dev) |dev| dev.retained = true;
+    if (volume.fat_dev) |dev| dev.retained = true;
     mount_point_len = @min(mount_point.len, mount_point_buf.len);
     @memcpy(mount_point_buf[0..mount_point_len], mount_point[0..mount_point_len]);
     serial.serialWrite("[FAT32] Mounted at ");
@@ -897,10 +903,10 @@ fn mountFs(fs_name: []const u8, mount_point: []const u8) bool {
 
 fn probeVolume(dev: *blockdev.BlockDevice) bool {
     if (dev.sector_size != SECTOR_SIZE) return false;
-    fat_dev = dev;
+    volume.fat_dev = dev;
     var buf: [SECTOR_SIZE]u8 = undefined;
-    if (!readSector(0, &buf) or !parseBootSector(&buf) or total_sectors > blockdev.totalSectors(dev)) {
-        fat_dev = null;
+    if (!readSector(0, &buf) or !parseBootSector(&buf) or volume.total_sectors > blockdev.totalSectors(dev)) {
+        volume.fat_dev = null;
         return false;
     }
     return true;
@@ -909,17 +915,17 @@ fn probeVolume(dev: *blockdev.BlockDevice) bool {
 fn tryMount(dev: *blockdev.BlockDevice, mount_point: []const u8) bool {
     if (!probeVolume(dev)) return false;
     if (!mountFs("fat32", mount_point)) {
-        fat_dev = null;
+        volume.fat_dev = null;
         return false;
     }
     serial.serialWrite("[FAT32] ");
     serial.serialWrite(dev.name[0 .. std.mem.indexOfScalar(u8, &dev.name, 0) orelse dev.name.len]);
     serial.serialWrite(" sectors/cluster=");
-    serial.serialWriteDec(sectors_per_cluster);
+    serial.serialWriteDec(volume.sectors_per_cluster);
     serial.serialWrite(" FAT sectors=");
-    serial.serialWriteDec(fat_size_sectors);
+    serial.serialWriteDec(volume.fat_size_sectors);
     serial.serialWrite(" root cluster=");
-    serial.serialWriteDec(root_cluster);
+    serial.serialWriteDec(volume.root_cluster);
     if (isLogVolume()) serial.serialWrite(" label=ZLOG");
     serial.serialWrite("\n");
     return true;
@@ -980,12 +986,17 @@ const FormatLayout = struct {
 fn formatLayout(dev: *blockdev.BlockDevice) ?FormatLayout {
     if (dev.sector_size != SECTOR_SIZE) return null;
     const sectors = std.math.cast(u32, blockdev.totalSectors(dev)) orelse return null;
-    if (sectors < format_reserved + 65525) return null;
+
     const hidden = if (partition.getPartitionFromDev(dev)) |part|
         std.math.cast(u32, part.start_lba) orelse return null
     else
         0;
 
+    return layoutFor(sectors, hidden);
+}
+
+fn layoutFor(sectors: u32, hidden: u32) ?FormatLayout {
+    if (sectors < format_reserved + 65525) return null;
     const available = sectors - format_reserved;
     // Use 512-byte clusters on small volumes and 4 KiB once the volume is
     // large enough. Increase the size further if cluster numbers would overflow.
@@ -1076,4 +1087,117 @@ pub fn format(dev: *blockdev.BlockDevice) error{ Mounted, ReadOnly, UnsupportedG
     }
     if (!blockdev.writeSectors(dev, 0, 1, &boot)) return error.WriteFailed;
     if (!blockdev.flush(dev)) return error.FlushFailed;
+}
+
+pub const EspFile = struct {
+    path: []const u8,
+    bytes: []const u8,
+};
+
+const esp_dirs = [_][]const u8{ "/EFI", "/EFI/BOOT", "/boot" };
+
+pub fn checkEspSpace(sectors: u64, files: []const EspFile) !void {
+    const layout = layoutFor(std.math.cast(u32, sectors) orelse return error.UnsupportedGeometry, 0) orelse return error.UnsupportedGeometry;
+    const clusters = (layout.sectors - format_reserved - format_fats * layout.fat_sectors) / layout.sectors_per_cluster;
+    const size = @as(usize, layout.sectors_per_cluster) * SECTOR_SIZE;
+    // The fixed ESP tree fits each directory in one cluster, including LFNs.
+    var needed: usize = 1 + esp_dirs.len;
+    for (files) |file| {
+        if (file.bytes.len == 0 or file.bytes.len > MAX_U32) return error.InvalidFileSize;
+        needed += (file.bytes.len + size - 1) / size;
+    }
+    if (needed > clusters) return error.NoSpace;
+}
+
+/// Shell-only synchronous operation on a newly formatted ESP. No VFS handles
+/// or mounts are created. Restore the mounted volume before returning to the
+/// shell (including on errors). Do not service deferred VFS work in this scope.
+pub fn populateEsp(dev: *blockdev.BlockDevice, files: []const EspFile, step: *[]const u8) !void {
+    const saved = volume;
+    defer volume = saved;
+    volume = .{};
+    step.* = "read FAT32 boot sector";
+    if (!probeVolume(dev) or volume.root_cluster != 2) return error.InvalidVolume;
+    for (esp_dirs) |path| {
+        step.* = path;
+        if (!makeDirectory(path)) return error.CreateDirectoryFailed;
+    }
+    for (files) |file| {
+        step.* = file.path;
+        try writeFreshFile(file);
+    }
+    step.* = "flush ESP";
+    if (!blockdev.flush(dev)) return error.FlushFailed;
+    step.* = "reread FAT32 boot sector";
+    if (!probeVolume(dev)) return error.InvalidVolume;
+    for (files) |file| {
+        step.* = file.path;
+        try verifyFile(file);
+    }
+}
+
+// On an empty volume allocate consecutive clusters in one forward pass.
+// Rewalking the chain for every sector is quadratic for multi-MiB kernels.
+fn writeFreshFile(file: EspFile) !void {
+    const parent = resolvePath(file.path) orelse return error.PathNotFound;
+    const first = volume.next_alloc_hint;
+    const cluster_bytes = @as(usize, volume.sectors_per_cluster) * SECTOR_SIZE;
+    const count: u32 = @intCast((file.bytes.len + cluster_bytes - 1) / cluster_bytes);
+    if (count > volume.cluster_count + 2 - first) return error.NoSpace;
+    const end = first + count;
+    var cluster = first;
+    while (cluster < end) {
+        const index = cluster / 128;
+        const sector = volume.fat_start_sector + index;
+        var fat: [SECTOR_SIZE]u8 = undefined;
+        if (!readSector(sector, &fat)) return error.ReadFatFailed;
+        while (cluster < end and cluster / 128 == index) : (cluster += 1) {
+            const offset = (cluster % 128) * 4;
+            if (readU32(&fat, offset) != 0) return error.ClusterInUse;
+            writeU32(&fat, offset, if (cluster + 1 == end) FAT32_EOC else cluster + 1);
+        }
+        for (0..volume.num_fats) |copy| {
+            if (!writeSector(sector + copy * volume.fat_size_sectors, &fat)) return error.WriteFatFailed;
+        }
+    }
+    volume.next_alloc_hint = end;
+
+    var remaining = file.bytes;
+    for (0..@as(usize, count) * volume.sectors_per_cluster) |i| {
+        var sector: [SECTOR_SIZE]u8 = @splat(0);
+        const n = @min(remaining.len, sector.len);
+        @memcpy(sector[0..n], remaining[0..n]);
+        if (!writeSector(clusterToSector(first) + i, &sector)) return error.WriteFailed;
+        remaining = remaining[n..];
+    }
+    const entry = createDirEntry(parent.dir_cluster, parent.name, 0x20, first) orelse return error.CreateEntryFailed;
+    if (!updateFileEntry(&.{ .slot = entry.slot, .first_cluster = first, .file_size = @intCast(file.bytes.len) }))
+        return error.UpdateEntryFailed;
+}
+
+fn verifyFile(file: EspFile) !void {
+    const parent = resolvePath(file.path) orelse return error.VerifyPathFailed;
+    const entry = (try lookup(parent.dir_cluster, parent.name)) orelse return error.VerifyEntryFailed;
+    if (entryAttr(&entry.raw) & ATTR_DIRECTORY != 0 or entrySize(&entry.raw) != file.bytes.len)
+        return error.VerifySizeFailed;
+    const Sha = std.crypto.hash.sha2.Sha256;
+    var hash = Sha.init(.{});
+    var cluster = entryFirst(&entry.raw);
+    var left = file.bytes.len;
+    while (left > 0) {
+        const link = fatEntry(cluster) orelse return error.VerifyFatFailed;
+        for (0..volume.sectors_per_cluster) |i| {
+            var sector: [SECTOR_SIZE]u8 = undefined;
+            if (!readSector(clusterToSector(cluster) + i, &sector)) return error.VerifyReadFailed;
+            const n = @min(left, sector.len);
+            hash.update(sector[0..n]);
+            left -= n;
+            if (left == 0) break;
+        }
+        if (left == 0 and link < 0x0ffffff8) return error.VerifyChainFailed;
+        cluster = link;
+    }
+    var expected: [32]u8 = undefined;
+    Sha.hash(file.bytes, &expected, .{});
+    if (!std.mem.eql(u8, &expected, &hash.finalResult())) return error.Sha256Mismatch;
 }

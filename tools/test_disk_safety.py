@@ -19,9 +19,11 @@ IMAGE_SIZE = 16 * 1024 * 1024
 
 
 class Guest:
-    def __init__(self, iso, drives, devices):
+    def __init__(self, iso, drives, devices, timeout=20):
+        self.timeout = timeout
+        boot = ["-cdrom", str(iso), "-boot", "d"] if iso else ["-boot", "c"]
         self.process = subprocess.Popen(
-            [find_qemu(), "-cdrom", str(iso), "-boot", "d", "-m", "512M",
+            [find_qemu(), *boot, "-m", "512M",
              "-display", "none", "-serial", "stdio", "-no-reboot",
              "-netdev", "user,id=net", "-device", "e1000,netdev=net",
              *drives, *devices],
@@ -47,7 +49,7 @@ class Guest:
         self.process.stdout.close()
 
     def read_until(self, marker):
-        deadline = time.monotonic() + 20
+        deadline = time.monotonic() + self.timeout
         while marker not in self.pending:
             remaining = deadline - time.monotonic()
             if remaining <= 0 or not self.selector.select(remaining):

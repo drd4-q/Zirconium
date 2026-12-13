@@ -170,6 +170,7 @@ const command_table = [_]CmdEntry{
     .{ .name = "hexdump", .run = files.cmdHexdump },
     .{ .name = "mkfs", .run = runMkfs },
     .{ .name = "mkgpt", .run = runMkgpt },
+    .{ .name = "install", .run = runInstall, .feature = .fat32 },
     .{ .name = "lsblk", .run = runLsblk },
     .{ .name = "df", .run = runDf },
     .{ .name = "uptime", .run = runUptime },
@@ -522,6 +523,10 @@ fn runMkfs(args: []const u8) void {
     vga.write("mkfs: ");
     vga.write(label);
     vga.write(" format complete\n");
+}
+
+fn runInstall(args: []const u8) void {
+    if (config.features.fat32) @import("programs/install.zig").run(args, confirmDiskWrite);
 }
 
 fn runMkgpt(args: []const u8) void {

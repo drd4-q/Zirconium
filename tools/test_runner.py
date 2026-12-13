@@ -11,6 +11,8 @@ import sys
 import time
 import threading
 import os
+from pathlib import Path
+import tempfile
 
 def run_command(cmd, cwd=None):
     print(f"[TEST RUNNER] Executing: {' '.join(cmd)}")
@@ -145,6 +147,31 @@ def patch_kernel_iso(repo_root):
         print("[TEST RUNNER] KERNEL.BIN ISO record not found; rebuilding ISO")
     return build_fresh_iso(repo_root)
 
+def test_uefi_install(repo_root):
+    """Use a production ISO so the installed kernel boots directly to the shell."""
+    code, variables = os.getenv("OVMF_CODE"), os.getenv("OVMF_VARS")
+    if code or variables:
+        if not code or not variables:
+            sys.exit("Set both OVMF_CODE and OVMF_VARS")
+    else:
+        for suffix in ("_4M", ""):
+            base = Path("/usr/share/OVMF")
+            code = base / f"OVMF_CODE{suffix}.fd"
+            variables = base / f"OVMF_VARS{suffix}.fd"
+            if code.is_file() and variables.is_file():
+                break
+        else:
+            print("[SKIP] install: set OVMF_CODE and OVMF_VARS to enable UEFI tests")
+            return
+    with tempfile.TemporaryDirectory(prefix="zirconium-production-") as tmp:
+        iso = str(Path(tmp) / "production.iso")
+        kernel = str(Path(tmp) / "bin" / "kernel")
+        run_command(["zig", "build", "-Drelease", "-Dselftest=false", "--prefix", tmp], repo_root)
+        run_command([sys.executable, "tools/mkiso.py", "--kernel", kernel, "--output", iso], repo_root)
+        run_command([sys.executable, "tools/test_install.py", "--iso", iso,
+                     "--ovmf-code", str(code), "--ovmf-vars", str(variables)], repo_root)
+
+
 def main():
     repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
     print(f"[TEST RUNNER] Project Root: {repo_root}")
@@ -265,6 +292,7 @@ def main():
     all_passed = all_passed and preempted and fp_ok
 
     if all_passed:
+        test_uefi_install(repo_root)
         print("\nALL INTEGRATION TESTS PASSED CLEANLY! (100% SUCCESS)\n")
         sys.exit(0)
     else:

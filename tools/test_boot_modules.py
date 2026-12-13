@@ -35,7 +35,8 @@ def main():
     args = parser.parse_args()
     if bool(args.ovmf_code) != bool(args.ovmf_vars):
         parser.error("--ovmf-code and --ovmf-vars must be supplied together")
-    files = [("kernel.bin", args.kernel), ("BOOTX64.EFI", ROOT / "limine/BOOTX64.EFI")]
+    files = [("kernel.bin", args.kernel), ("BOOTX64.EFI", ROOT / "limine/BOOTX64.EFI"),
+             ("limine.conf", ROOT / "limine.conf")]
 
     for iso in args.iso:
         boot(iso, [], files)

@@ -277,6 +277,12 @@ pub fn checkWriteEspGpt(dev: *blockdev.BlockDevice) GptCheckError!void {
         return error.NoPartitionSlot;
 }
 
+/// Size of the partition writeEspGpt will create, excluding both GPTs.
+pub fn plannedEspSectors(dev: *blockdev.BlockDevice) GptCheckError!u64 {
+    try checkWriteEspGpt(dev);
+    return blockdev.totalSectors(dev) - 1 - gpt_table_sectors - esp_start_lba;
+}
+
 fn newGuid(random: std.Random) [16]u8 {
     var guid: [16]u8 = undefined;
     random.bytes(&guid);

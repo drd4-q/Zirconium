@@ -3,6 +3,7 @@
 const std = @import("std");
 const acpi = @import("../arch/acpi.zig");
 
+pub var uefi = false;
 pub const magic = 0x36d76289;
 
 var info: [144]u8 align(8) = @splat(0);
@@ -70,6 +71,7 @@ pub fn convert(address: u32) ?u32 {
                     flags |= 1 << 12;
                 }
             },
+            12 => uefi = len >= 16 and std.mem.readInt(u64, tag[8..16], .little) != 0,
             14, 15 => acpi.offerRsdp(tag[8..], kind == 15),
             else => {},
         }

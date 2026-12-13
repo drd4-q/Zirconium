@@ -77,6 +77,11 @@ and the following 10 raw substrings:
 
 `[BOOT] Kernel loaded`, `[BOOT] System init done`, `[MEM] Physical memory manager initialized`, `[APIC] Local APIC timer initialized`, `[SMP] AP CPU 1 online`, `[USER] Hello from Ring 3 (user space)!`, `[USER-NET] Created socket via sys_socket`, `[USER-NET] Connected to 10.0.2.2:80 via sys_connect`, `[USER-HEAP] malloc(64)+malloc(128) via SYS_BRK OK`, `[USER-HEAP] free + reuse OK`.
 
+- After the serial checks, the runner builds a separate production ISO in a
+  temporary directory and tests UEFI installation on virtio when OVMF is
+  available. Set both `OVMF_CODE` and `OVMF_VARS` to matching firmware paths
+  or use the standard pair in `/usr/share/OVMF`. Without firmware the runner
+  reports the installation check as skipped.
 - The same 10 markers are re-asserted by e2e `TC-REGR-01`. Markers are **raw substrings** —
   renaming a kernel log string silently breaks both suites.
 - Crash triage: only `run.sh` passes `-d int,cpu_reset -D qemu.log` (and attaches
@@ -126,6 +131,7 @@ multi-controller USB, and — when `disk.img` exists — one with
 | `tools/test_fat32_log.py` | Boots a FAT32 image and checks mount, `KERNEL.LOG`, nested dirs, multi-cluster append/copy. |
 | `tools/test_poweroff.py` | Checks that guest `poweroff` exits QEMU on `pc` and `q35` with BIOS and optional OVMF. Use a production ISO. |
 | `tools/test_acpi_smp.py --ovmf-code CODE.fd --ovmf-vars VARS.fd` | Boots the production ISO with four CPUs under SeaBIOS and OVMF. Checks RSDP discovery, AP startup and the shell prompt. |
+| `tools/test_install.py --ovmf-code CODE.fd --ovmf-vars VARS.fd --profile all --errors` | Installs from a production ISO onto temporary virtio, AHCI and USB images. Boots without the ISO, checks module hashes and exercises refusal and error paths. |
 | `tools/test_boot_modules.py` | Compares module sizes and SHA-256 from guest serial with host files. Accepts production ISOs built from the same kernel and optional OVMF firmware. |
 | `tools/test_gpt.py` | Replaces a partition table in QEMU, checks live rediscovery and verifies the image with `sgdisk -v`. Run against a production ISO. |
 | `tools/test_disk_safety.py` | Boots `kernel.iso` with temporary disks, checks `lsblk`, confirmation and mount refusal, compares SHA-256 hashes, and injects write/cache-flush errors. The optional `--case timeout` requires QEMU blkdebug with `delay-ns` support. |
@@ -209,8 +215,8 @@ ring-3 images at 48 MiB.
     and for a USB stick (config at the root of the FAT partition). **`odd():` does not work
     on the ISO** — it resolves to the whole optical volume, and the lookup fails; use
     `odd(1:):` if you must address the disc by number.
-  - Each entry uses `module_path` and `module_string` to pass `boot/kernel.bin` and
-    `EFI/BOOT/BOOTX64.EFI` to the kernel. PMM initialization reserves the descriptor,
+  - Each entry uses `module_path` and `module_string` to pass `boot/kernel.bin`,
+    `EFI/BOOT/BOOTX64.EFI` and `limine.conf` to the kernel. PMM initialization reserves the descriptor,
     string and payload pages before allocation. The shell startup logs the retained
     payload sizes and SHA-256 digests with `[MODULE]` prefixes.
   - `resolution: 1024x768x32` — the mode Limine sets up. It picks another one
@@ -721,6 +727,14 @@ serial log, the way the other drivers in the tree do.
   opens accept subdirectories. `mkgpt <disk>` replaces the partition map with one ESP from
   1 MiB through the last usable LBA. It requires `yes`, rejects mounted filesystems, and
   refreshes the selected disk in `lsblk` after flushing both GPT copies.
+  `install <disk>` requires a Multiboot 2 EFI64 system table tag. Boot the
+  production ISO under UEFI. Use `lsblk` to select a whole unmounted virtio,
+  AHCI or USB disk. After an exact `yes` the command replaces the GPT, formats
+  the ESP and writes the three boot modules. It flushes, resolves the paths
+  again and hashes the files from disk. Failures stop at the reported step
+  and can leave a partially written disk. The synchronous FAT32 population
+  code temporarily switches volume geometry and restores it before returning.
+  Keep deferred VFS work outside that scope.
   `vfs.isStaticHandle` prevents `kfree` on the
   static `open_files` BSS array — don't "fix" handle allocation in a way that bypasses it.
 - **Framebuffer/GUI:** `src/entry.S` requests a linear 1024x768x32 framebuffer (multiboot
