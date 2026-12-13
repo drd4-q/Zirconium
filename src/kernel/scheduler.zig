@@ -151,12 +151,121 @@ pub fn fork(frame: *isr.InterruptFrame, stack: u64, borrow: bool) void {
     switchToTaskInFrame(frame, child.id);
 }
 
-pub fn retryWait(frame: *isr.InterruptFrame, parent: *task.Task, child: *task.Task) void {
-    // Re-enter the two-byte x86 syscall with its original arguments.
-    frame.rip -= 2;
-    saveFrameToState(frame, parent);
-    parent.state = .blocked;
-    switchToTaskInFrame(frame, child.id);
+const timer = @import("../drivers/timer.zig");
+const Wait = union(enum) {
+    sleep: u64,
+    input,
+    socket,
+    disk,
+    child: i32, // task slot or -1 for any child
+};
+
+// One slot per BSP task. No allocation or device polling in the timer ISR.
+// A blocked syscall keeps its original stack, including the user FXSAVE area.
+var waits: [task.MAX_TASKS]?Wait = @splat(null);
+var irq_stacks: [task.MAX_TASKS][task.KERNEL_STACK_SIZE]u8 align(16) = undefined;
+pub var idle_ticks: u64 = 0;
+pub var wait_switches: u64 = 0;
+extern fn park_on_stack(top: usize, idle: bool) void;
+
+fn wake(i: usize) void {
+    waits[i] = null;
+    if (tasks[i].state == .blocked) tasks[i].state = .ready;
+}
+
+pub fn childExited(parent: usize, child: usize) void {
+    if (waits[parent]) |reason| {
+        if (reason == .child and (reason.child == -1 or reason.child == child)) wake(parent);
+    } else if (tasks[parent].state == .blocked and tasks[child].borrowed_space) {
+        // vfork suspended the parent in its user frame.
+        tasks[parent].state = .ready;
+    }
+}
+
+fn block(reason: Wait) void {
+    const flags = asm volatile ("pushfq; popq %[f]; cli"
+        : [f] "=r" (-> u64),
+        :
+        : .{ .memory = true });
+    defer if (flags & 0x200 != 0) {
+        asm volatile ("sti" ::: .{ .memory = true });
+    };
+    const i: usize = @intCast(current_task);
+    waits[i] = reason;
+    while (waits[i] != null) {
+        tasks[i].state = .blocked;
+        park_on_stack(@intFromPtr(&irq_stacks[i]) + irq_stacks[i].len, pickNextUserTask(i) == null);
+    }
+    tasks[i].state = .running;
+}
+
+pub fn sleepMs(ms: u64) void {
+    if (ms == 0) return;
+    const ticks = (ms *| @import("config").timer_hz +| 999) / 1000;
+    block(.{ .sleep = timer.tickCount() +% ticks });
+}
+
+pub fn waitInput() void {
+    block(.input);
+    @import("../drivers/usb.zig").poll();
+    @import("../drivers/usb.zig").pollHid();
+}
+
+pub fn waitSocket(c: *@import("../net/tcp.zig").Connection) void {
+    const start = timer.tickCount();
+    const limit = 3 * @as(u64, @import("config").timer_hz);
+    while (!c.rx_ready and c.state == .established and timer.tickCount() -% start < limit) {
+        @import("../net/mod.zig").poll();
+        if (!c.rx_ready and c.state == .established) block(.socket);
+    }
+}
+
+// Only a read from an open descriptor can suspend in the legacy single-chain
+// virtio driver. Boot, exec (kernel CR3), log sinks and IRQs stay synchronous.
+pub var disk_reader: i32 = -1;
+pub fn waitDisk() void {
+    block(.disk);
+}
+
+/// NoChild means no matching child exists. A null result means WNOHANG
+/// found a live child whose exit status is not yet available.
+pub fn waitChild(id: i32, nohang: bool) error{NoChild}!?*task.Task {
+    while (true) {
+        var live = false;
+        for (tasks[0..task_count], 0..) |*child, i| {
+            if (child.parent_id != current_task or (id != -1 and id != i)) continue;
+            if (child.state == .finished) return child;
+            live = true;
+        }
+        if (!live) return error.NoChild;
+        if (nohang) return null;
+        block(.{ .child = id });
+    }
+}
+
+/// Called only on the alternate stack via kernel INT 0x82 or an idle tick.
+pub fn switchBlocked(frame: *isr.InterruptFrame) void {
+    const i: usize = @intCast(current_task);
+    const next = pickNextUserTask(i) orelse return;
+    if (next == i) return;
+    saveFrameToState(frame, &tasks[i]);
+    wait_switches += 1;
+    switchToTaskInFrame(frame, next);
+}
+
+fn wakeTimed() void {
+    const now = timer.tickCount();
+    for (waits[0..task_count], 0..) |slot, i| {
+        const reason = slot orelse continue;
+        switch (reason) {
+            .sleep => |deadline| if (@as(i64, @bitCast(now -% deadline)) >= 0) {
+                wake(i);
+            },
+            .child => {},
+            // Poll-driven transports retry in syscall context once per tick.
+            .input, .socket, .disk => wake(i),
+        }
+    }
 }
 
 fn registerUser(t: *task.Task, entry_vaddr: u64, label: []const u8) ?u32 {
@@ -315,6 +424,11 @@ pub fn runTask(id: u32) void {
 
     t.state = .finished;
     current_task = -1;
+    port.serialWrite("[SCHED] idle_ticks=");
+    port.serialWriteDec(idle_ticks);
+    port.serialWrite(" wait_switches=");
+    port.serialWriteDec(wait_switches);
+    port.serialWrite("\n");
 }
 
 /// Exit code of a finished task, or null if it is still running / not a task.
@@ -410,16 +524,8 @@ fn jumpToUser(t: *task.Task) void {
     );
 }
 
-// ───────────────────────── preemption (user <-> user) ─────────────────────────
-//
-// The scheduler switches ring-3 tasks by rewriting the *current* InterruptFrame
-// in place.  The ISR's normal `iretq` then lands in the next task, so there is
-// no nested context switch and no need for a separate kernel stack yet.
-//
-// Deliberately restricted to user<->user transitions: kernel-mode execution is
-// non-preemptible (like Linux without PREEMPT) and a top-level task still
-// returns to its C caller through `sys_exit_return`.  That keeps every existing
-// path intact while making fork() children actually run.
+// The common iretq epilogue can resume user code or park_on_stack.
+// Arbitrary kernel instructions remain non-preemptible.
 
 /// Copy the architecture-visible part of a task's saved state into an interrupt
 /// frame built by isr.S so the assembly epilogue resumes exactly that task.
@@ -442,7 +548,7 @@ fn loadStateIntoFrame(frame: *isr.InterruptFrame, t: *task.Task) void {
     frame.r15 = s.r15;
     frame.rip = s.rip;
     frame.rsp = s.rsp;
-    frame.rflags = s.rflags | 0x200; // IF=1: a task never resumes with IRQs off
+    frame.rflags = if (s.cs & 3 == 3) s.rflags | 0x200 else s.rflags;
     frame.cs = s.cs;
     frame.ss = s.ss;
     frame.fpuState().* = t.fpu_state;
@@ -541,6 +647,11 @@ pub fn redirectTargetFor(t: *task.Task, exiting: usize) i32 {
     if (preempted_from >= 0 and @as(usize, @intCast(preempted_from)) < task_count and
         @as(usize, @intCast(preempted_from)) != exiting and
         tasks[@intCast(preempted_from)].state == .running) return preempted_from;
+    if (pickNextUserTask(exiting)) |next| return @intCast(next);
+    // If only parked tasks remain, one continuation must run the idle loop.
+    for (waits[0..task_count], 0..) |slot, i| {
+        if (slot != null and i != exiting) return @intCast(i);
+    }
     return -1;
 }
 
@@ -562,8 +673,7 @@ pub fn onTick(frame: *isr.InterruptFrame) bool {
     const preemptible = tasks[cur].state == .running and tasks[cur].task_type == .user and
         tasks[cur].address_space != null;
     if (!preemptible) return false;
-    // Only switch away from ring 3: a kernel-mode context has no iretq frame
-    // to rewrite and must run to its next blocking point.
+    // Only explicit wait points use the separate kernel continuation path.
     if ((frame.cs & 3) != 3) return false;
 
     const next = pickNextUserTask(cur) orelse return false;
@@ -612,6 +722,9 @@ pub fn yieldCurrent() void {
 /// the very tick that would release it cannot arrive while IF is clear.
 pub fn scheduleTick(frame: ?*isr.InterruptFrame) void {
     tick_count += 1;
+    const idle = current_task >= 0 and tasks[@intCast(current_task)].state == .blocked and waits[@intCast(current_task)] != null;
+    if (idle) idle_ticks += 1;
+    wakeTimed();
 
     // The hypervisor's own devices are serviced from the tick: a guest
     // spinning in a wait loop needs an answer from the hypervisor, and the
@@ -622,6 +735,7 @@ pub fn scheduleTick(frame: ?*isr.InterruptFrame) void {
     }
 
     if (frame) |f| {
+        if (idle) return switchBlocked(f);
         const cur_signed = current_task;
         if (cur_signed >= 0) {
             const cur: usize = @intCast(cur_signed);

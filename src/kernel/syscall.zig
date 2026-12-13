@@ -9,10 +9,8 @@ const task = @import("task.zig");
 const fdtable = @import("fdtable.zig");
 const pmm = @import("pmm.zig");
 const vmm = @import("vmm.zig");
-const kb = @import("../drivers/keyboard.zig");
 const timer = @import("../drivers/timer.zig");
 const tcp = @import("../net/tcp.zig");
-const net = @import("../net/mod.zig");
 
 pub const SyscallNumber = enum(u64) {
     SYS_WRITE = 1,
@@ -65,6 +63,8 @@ fn readUserStr(ptr: u64, max_len: usize) ?[256]u8 {
 }
 
 pub export fn syscall_handler(frame: *isr_mod.InterruptFrame) callconv(.c) void {
+    // A suspended virtio read owns the single request chain and VFS cursor.
+    while (scheduler.disk_reader >= 0 and scheduler.disk_reader != scheduler.current_task) scheduler.waitDisk();
     syscall_dispatch(frame);
     // If the task called exit(), it is gone and the frame now belongs to its
     // parent. Returning immediately keeps every later write to the frame from
@@ -139,36 +139,12 @@ fn nativeDispatch(frame: *isr_mod.InterruptFrame) void {
 
             if (fd == 0) { // stdin -> keyboard
                 const buf: [*]u8 = @ptrFromInt(buf_ptr);
-                var count: usize = 0;
-                // Bounded wait, same reason as fdtable.read: `hlt` with IF
-                // cleared is an unrecoverable halt.
-                var idle_spins: u32 = 0;
-                while (count < max_len) {
-                    if (idle_spins >= fdtable.IDLE_SPIN_LIMIT) break;
-                    if (kb.pollKey()) |ch| {
-                        idle_spins = 0;
-                        if (ch == '\n' or ch == '\r') {
-                            buf[count] = '\n';
-                            count += 1;
-                            break;
-                        } else if (ch == 0x08) { // backspace
-                            if (count > 0) {
-                                count -= 1;
-                                vga.putChar(0x08);
-                                vga.putChar(' ');
-                                vga.putChar(0x08);
-                            }
-                        } else if (ch >= 0x20) {
-                            buf[count] = ch;
-                            count += 1;
-                            vga.putChar(ch);
-                        }
-                    } else {
-                        idle_spins += 1;
-                        asm volatile ("pause" ::: .{ .memory = true });
-                    }
+                if (max_len == 0) {
+                    frame.rax = 0;
+                    return;
                 }
-                frame.rax = count;
+                const t = &scheduler.tasks[@intCast(scheduler.current_task)];
+                frame.rax = @bitCast(fdtable.readConsole(t, buf[0..max_len]));
             } else {
                 frame.rax = @bitCast(@as(isize, -9)); // EBADF
             }
@@ -176,7 +152,7 @@ fn nativeDispatch(frame: *isr_mod.InterruptFrame) void {
         .SYS_SLEEP => {
             // rdi is attacker-controlled and 64-bit wide: @intCast straight to
             // u32 panics in Debug and truncates in release. Truncate instead.
-            timer.sleep(@truncate(frame.rdi));
+            scheduler.sleepMs(@as(u32, @truncate(frame.rdi)));
             frame.rax = 0;
         },
         .SYS_TIME => {
@@ -306,35 +282,14 @@ fn nativeDispatch(frame: *isr_mod.InterruptFrame) void {
             serial.serialWrite("\n");
         },
         .SYS_WAITPID => {
-            // rdi = pid to wait for (-1 = any child)
-            const wait_pid: i32 = @intCast(@as(i64, @bitCast(frame.rdi)));
-            const current_idx = scheduler.current_task;
-            if (current_idx < 0) {
-                frame.rax = @bitCast(@as(isize, -1));
+            const pid: i32 = @bitCast(@as(u32, @truncate(frame.rdi)));
+            const result = scheduler.waitChild(pid, false) catch {
+                frame.rax = @bitCast(@as(isize, -10));
                 return;
-            }
-            const parent_id = scheduler.tasks[@intCast(current_idx)].id;
-
-            // Search for a finished child
-            var found: i32 = -1;
-            var i: usize = 0;
-            while (i < scheduler.task_count) : (i += 1) {
-                const t = &scheduler.tasks[i];
-                if (t.parent_id != @as(i32, @intCast(parent_id))) continue;
-                if (t.state != .finished) continue;
-                if (wait_pid != -1 and t.id != @as(u32, @intCast(wait_pid))) continue;
-                found = @intCast(i);
-                break;
-            }
-
-            if (found >= 0) {
-                // Return child PID; exit_code stored in rax of the child's exit
-                frame.rax = scheduler.tasks[@intCast(found)].id;
-                scheduler.tasks[@intCast(found)].parent_id = -1;
-            } else {
-                // No finished child found
-                frame.rax = @bitCast(@as(isize, -1)); // ECHILD
-            }
+            };
+            const child = result.?;
+            frame.rax = child.id;
+            child.parent_id = -1;
         },
         .SYS_SOCKET => {
             const current_idx = scheduler.current_task;
@@ -452,22 +407,13 @@ fn nativeDispatch(frame: *isr_mod.InterruptFrame) void {
                 return;
             }
 
-            // Block up to ~3s for data to arrive.
-            const deadline = timer.tickCount() +% 300;
-            while (!conn.rx_ready and conn.state == .established and timer.tickCount() < deadline) {
-                net.poll();
-            }
-
-            if (conn.rx_ready and conn.rx_len > 0) {
-                const user_buf: [*]u8 = @ptrFromInt(buf_ptr);
-                const copy_len = @min(conn.rx_len, max_len);
-                @memcpy(user_buf[0..copy_len], conn.rx_buf[0..copy_len]);
-                conn.rx_len = 0;
-                conn.rx_ready = false;
-                frame.rax = copy_len;
-            } else {
+            if (max_len == 0) {
                 frame.rax = 0;
+                return;
             }
+            scheduler.waitSocket(conn);
+            const user_buf: [*]u8 = @ptrFromInt(buf_ptr);
+            frame.rax = tcp.receive(conn, user_buf[0..max_len]);
         },
         else => {
             serial.serialWrite("[SYSCALL] Unknown syscall: ");

@@ -11,12 +11,6 @@ pub const STDIN: usize = 0;
 pub const STDOUT: usize = 1;
 pub const STDERR: usize = 2;
 
-/// How long a console read keeps waiting for input before returning what it has.
-/// Interrupts are disabled for the duration of a syscall, so the wait cannot
-/// use `hlt`; this bound is what turns "no input ever arrives" into a short read
-/// instead of a permanently halted machine.
-pub const IDLE_SPIN_LIMIT: u32 = 200_000;
-
 /// Serial counterpart of kb.pollKey() for console stdin: CR -> LF, DEL -> BS.
 fn serialPollKey() ?u8 {
     const raw = @import("../system/serial.zig").pollRead() orelse return null;
@@ -126,69 +120,19 @@ pub fn write(t: *task.Task, fd: usize, buf: []const u8) isize {
 pub fn read(t: *task.Task, fd: usize, buf: []u8) isize {
     const desc = get(t, fd) orelse return -9; // EBADF
     switch (desc) {
-        .console => {
-            if (buf.len == 0) return 0;
-            // Line-oriented like a tty in canonical mode: programs such as a
-            // shell expect read() to return at the newline. Keyboard first,
-            // serial console second (headless automation).
-            var count: usize = 0;
-            // Bounded wait. `hlt` here is a permanent machine lockup: IF is
-            // cleared for the whole syscall (IA32_FMASK clears it on entry and
-            // nothing re-enables it before this loop), so `hlt` halts with no
-            // possible wake-up - and the cooperative scheduler cannot preempt
-            // it either. Spin with a cap instead, so a blocking read degrades
-            // into a short read rather than a dead machine.
-            var idle_spins: u32 = 0;
-            while (count < buf.len) {
-                const ch = kb.pollKey() orelse serialPollKey() orelse {
-                    if (idle_spins < IDLE_SPIN_LIMIT) {
-                        idle_spins += 1;
-                        asm volatile ("pause" ::: .{ .memory = true });
-                        continue;
-                    }
-                    break;
-                };
-                idle_spins = 0;
-                if (ch == '\n' or ch == '\r') {
-                    putConsoleChar(t, '\n');
-                    buf[count] = '\n';
-                    count += 1;
-                    break;
-                }
-                if (ch == 0x08) {
-                    if (count > 0) {
-                        count -= 1;
-                        putConsoleChar(t, 0x08);
-                        putConsoleChar(t, ' ');
-                        putConsoleChar(t, 0x08);
-                    }
-                    continue;
-                }
-                if (ch < 0x20 or ch >= 0x80) continue;
-                buf[count] = ch;
-                count += 1;
-                putConsoleChar(t, ch);
-            }
-            return @intCast(count);
-        },
+        .console => return readConsole(t, buf),
         .serial => return 0,
         .file => |h| {
+            const scheduler = @import("scheduler.zig");
+            scheduler.disk_reader = scheduler.current_task;
+            defer scheduler.disk_reader = -1;
             const n = vfs.read(h, buf);
             return @intCast(n);
         },
         .socket => |c| {
-            const net = @import("../net/mod.zig");
-            const timer = @import("../drivers/timer.zig");
-            const deadline = timer.tickCount() +% 300;
-            while (!c.rx_ready and c.state == .established and timer.tickCount() < deadline) {
-                net.poll();
-            }
-            if (!c.rx_ready or c.rx_len == 0) return 0;
-            const n = @min(c.rx_len, buf.len);
-            @memcpy(buf[0..n], c.rx_buf[0..n]);
-            c.rx_len = 0;
-            c.rx_ready = false;
-            return @intCast(n);
+            if (buf.len == 0) return 0;
+            @import("scheduler.zig").waitSocket(c);
+            return @intCast(@import("../net/tcp.zig").receive(c, buf));
         },
         .dir => return -21, // EISDIR
     }
@@ -216,4 +160,38 @@ pub fn tell(t: *task.Task, fd: usize) u64 {
         .file => |h| h.offset,
         else => 0,
     };
+}
+
+pub fn readConsole(t: *task.Task, buf: []u8) isize {
+    if (buf.len == 0) return 0;
+    // Line-oriented like a tty in canonical mode: programs such as a
+    // shell expect read() to return at the newline. Keyboard first,
+    // serial console second (headless automation).
+    var count: usize = 0;
+    while (count < buf.len) {
+        const ch = kb.pollKey() orelse serialPollKey() orelse {
+            @import("scheduler.zig").waitInput();
+            continue;
+        };
+        if (ch == '\n' or ch == '\r') {
+            putConsoleChar(t, '\n');
+            buf[count] = '\n';
+            count += 1;
+            break;
+        }
+        if (ch == 0x08) {
+            if (count > 0) {
+                count -= 1;
+                putConsoleChar(t, 0x08);
+                putConsoleChar(t, ' ');
+                putConsoleChar(t, 0x08);
+            }
+            continue;
+        }
+        if (ch < 0x20 or ch >= 0x80) continue;
+        buf[count] = ch;
+        count += 1;
+        putConsoleChar(t, ch);
+    }
+    return @intCast(count);
 }

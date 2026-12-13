@@ -429,8 +429,8 @@ legacy PIT IRQ 0 in the 8259 PIC (`pic.mask(0)`) so exactly one source ticks.
 `@atomicRmw` and read via `timer.tickCount()` — a plain read in a spin loop can be hoisted
 out, silently deleting the delay.
 
-**The tick handler must never block.** `scheduleTick` does only the preemption decision
-(bounded, no waits) plus servicing the ZVP devices. USB/HID/net polling lives in
+**The tick handler must never block.** `scheduleTick` scans the bounded wait
+table, schedules runnable tasks and services ZVP devices. USB/HID/net polling lives in
 `scheduler.pollDeferred()`, called from the shell input loop and between scheduled tasks. A
 poll that spins on a hardware bit inside an ISR deadlocks the machine: IF is clear, so the
 tick that would release it can never arrive.
@@ -439,9 +439,26 @@ tick that would release it can never arrive.
 task is preemptible. On a tick with an expired slice (`TIME_SLICE`), `onTick` rewrites the
 **current `InterruptFrame`** in place — save the old task's `saved_state`, load the next
 task's, set CR3/TSS.RSP0/FS/GS — and the ISR's normal `iretq` transfers control, so there is
-no nested context switch and no per-interrupt stack yet. Transitions are therefore
-restricted to user↔user; kernel-mode is non-preemptible, and a task inside a syscall
-(e.g. `sleep`) holds the CPU. A task that exits while a live parent exists is resumed
+no nested context switch. Kernel code can switch tasks at explicit waits.
+`park_on_stack` saves the syscall RSP in RAX and switches to the task's own
+16 KiB interrupt stack with IF clear. Kernel-only INT 0x82 hands off immediately
+when a peer is ready. Otherwise STI/HLT waits for an interrupt. A timer tick
+can then return to a different task. Resuming the parked frame restores the
+syscall RSP with interrupts disabled. The original user frame and FPU image
+remain on the syscall stack.
+
+`scheduler.waits` stores one tagged entry per blocked task on the BSP. Child
+exit wakes a matching waiter. Sleep uses a timer deadline. Console, TCP and
+virtio reads retry from syscall context on ticks. The legacy virtio driver
+parks slow reads of open descriptors after a short poll. The reader owns the
+single request chain until the read completes, so other syscall entries wait
+during that interval. Boot and loader I/O remain synchronous.
+`python3 tools/test_blocking.py` uses a production ISO, Zig and mtools.
+It checks a virtio file read, overlapping sleeps, delayed serial input,
+XMM preservation and wait4. The shell logs cumulative `idle_ticks` for timer
+ticks on the idle stack and `wait_switches` for handoffs from wait points.
+
+An exit with a runnable parent or another live continuation returns
 through `exit_redirect` → `applyExitRedirect`, otherwise `sys_exit_return` would land in
 the C frame of whoever launched the *original* task. `preempted_from` records who to hand
 the CPU back to and `redirectTargetFor` excludes the exiting task so it cannot resurrect

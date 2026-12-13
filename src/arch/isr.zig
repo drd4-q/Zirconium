@@ -110,6 +110,7 @@ pub var current_frame: ?*InterruptFrame = null;
 export fn isr_handler(frame: *InterruptFrame) callconv(.c) void {
     current_frame = frame;
     const int_num = frame.int_num;
+    if (int_num == 0x82) return @import("../kernel/scheduler.zig").switchBlocked(frame);
 
     if (int_num < 32) {
         // The double fault is the last report the machine can make: it means
@@ -152,25 +153,39 @@ export fn isr_handler(frame: *InterruptFrame) callconv(.c) void {
         serial.serialWrite("  Error code: 0x");
         serial.serialWriteHex(frame.error_code);
         serial.serialWrite("\n");
-        serial.serialWrite("  RAX=0x"); serial.serialWriteHex(frame.rax);
-        serial.serialWrite(" RBX=0x"); serial.serialWriteHex(frame.rbx);
-        serial.serialWrite(" RCX=0x"); serial.serialWriteHex(frame.rcx);
-        serial.serialWrite(" RDX=0x"); serial.serialWriteHex(frame.rdx);
+        serial.serialWrite("  RAX=0x");
+        serial.serialWriteHex(frame.rax);
+        serial.serialWrite(" RBX=0x");
+        serial.serialWriteHex(frame.rbx);
+        serial.serialWrite(" RCX=0x");
+        serial.serialWriteHex(frame.rcx);
+        serial.serialWrite(" RDX=0x");
+        serial.serialWriteHex(frame.rdx);
         serial.serialWrite("\n");
-        serial.serialWrite("  RSI=0x"); serial.serialWriteHex(frame.rsi);
-        serial.serialWrite(" RDI=0x"); serial.serialWriteHex(frame.rdi);
-        serial.serialWrite(" RBP=0x"); serial.serialWriteHex(frame.rbp);
-        serial.serialWrite(" RSP=0x"); serial.serialWriteHex(frame.rsp);
+        serial.serialWrite("  RSI=0x");
+        serial.serialWriteHex(frame.rsi);
+        serial.serialWrite(" RDI=0x");
+        serial.serialWriteHex(frame.rdi);
+        serial.serialWrite(" RBP=0x");
+        serial.serialWriteHex(frame.rbp);
+        serial.serialWrite(" RSP=0x");
+        serial.serialWriteHex(frame.rsp);
         serial.serialWrite("\n");
-        serial.serialWrite("  RIP=0x"); serial.serialWriteHex(frame.rip);
-        serial.serialWrite(" CS=0x"); serial.serialWriteHex(frame.cs);
-        serial.serialWrite(" RFLAGS=0x"); serial.serialWriteHex(frame.rflags);
-        serial.serialWrite(" SS=0x"); serial.serialWriteHex(frame.ss);
+        serial.serialWrite("  RIP=0x");
+        serial.serialWriteHex(frame.rip);
+        serial.serialWrite(" CS=0x");
+        serial.serialWriteHex(frame.cs);
+        serial.serialWrite(" RFLAGS=0x");
+        serial.serialWriteHex(frame.rflags);
+        serial.serialWrite(" SS=0x");
+        serial.serialWriteHex(frame.ss);
         serial.serialWrite("\n");
 
         if (int_num == 14) {
             var fault_addr: u64 = 0;
-            asm volatile ("movq %%cr2, %[addr]" : [addr] "=r" (fault_addr));
+            asm volatile ("movq %%cr2, %[addr]"
+                : [addr] "=r" (fault_addr),
+            );
             if (@import("../kernel/vmm.zig").handlePageFault(fault_addr, frame.error_code)) {
                 return;
             }
@@ -197,6 +212,7 @@ export fn isr_handler(frame: *InterruptFrame) callconv(.c) void {
 
             const proc = @import("../kernel/process.zig");
             proc.exitCurrent(-11);
+            if (@import("../kernel/scheduler.zig").applyExitRedirect(frame)) return;
         }
 
         vga.setColor(.light_red, .black);
@@ -219,7 +235,9 @@ export fn isr_handler(frame: *InterruptFrame) callconv(.c) void {
 
         if (int_num == 14) {
             var fault_addr: u64 = 0;
-            asm volatile ("movq %%cr2, %[addr]" : [addr] "=r" (fault_addr));
+            asm volatile ("movq %%cr2, %[addr]"
+                : [addr] "=r" (fault_addr),
+            );
             vga.write("CR2 (fault addr): 0x");
             vga.writeHex(fault_addr);
             vga.putChar('\n');

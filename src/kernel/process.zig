@@ -389,9 +389,7 @@ pub fn exitCurrent(code: i32) void {
         const parent_id = t.parent_id;
         if (parent_id >= 0) {
             const parent: usize = @intCast(parent_id);
-            if (scheduler.tasks[parent].state == .blocked) {
-                scheduler.tasks[parent].state = .ready;
-            }
+            scheduler.childExited(parent, idx);
         }
     }
 

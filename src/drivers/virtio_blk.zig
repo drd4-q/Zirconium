@@ -94,7 +94,14 @@ const Disk = struct {
                 serial.serialWrite("[VIRTIO-BLK] request timed out\n");
                 return false;
             }
-            asm volatile ("pause");
+            // Keep fast completions cheap. A slow descriptor read can
+            // park until the next poll without holding the CPU.
+            const sched = @import("../kernel/scheduler.zig");
+            if (sched.disk_reader >= 0 and sched.current_task == sched.disk_reader and
+                tsc.read() -% start > tsc.frequency / 10000)
+            {
+                sched.waitDisk();
+            } else asm volatile ("pause");
         }
         asm volatile ("lfence" ::: .{ .memory = true });
         const used = self.used_ring[index % self.size];

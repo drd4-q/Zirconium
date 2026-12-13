@@ -109,7 +109,7 @@
 - [x] ELF loader
 - [x] Address spaces per process
 - [x] exec syscall (load and run ELF binary from VFS path)
-- [x] waitpid syscall (check for finished children, non-blocking)
+- [x] Blocking native waitpid and Linux wait4 with WNOHANG
 - [x] fork syscall (clone task + address space; private user pages via `cloneUserSpace`)
 - [x] exit with status propagation to parent (SYS_EXIT stores task.exit_code + wakes blocked parent; waitpid returns child PID)
 - [ ] Signals (SIGTERM, SIGKILL, etc.)
@@ -190,11 +190,10 @@
 - [ ] W^X for user segments: with NXE on, ELF/PE data segments are still executable because the
       loaders map every segment with the same flags. Honour `PF_X` (omit `PAGE_NX` only for
       executable segments) now that `entry.S` enables NXE.
-- [ ] Per-interrupt kernel stack (IST in the IDT, or an explicit RSP swap in the ISR stubs).
-      Preemption can today only rewrite an `InterruptFrame` taken from ring 3, so a tick arriving
-      while a syscall holds IF=0 cannot switch tasks and a task in `sleep` keeps the CPU. This
-      is also what would make it safe to re-enable interrupts inside a syscall instead of the
-      bounded spin in `fdtable.IDLE_SPIN_LIMIT`.
+- [x] Switch RSP at syscall waits and schedule via INT 0x82 or the LAPIC tick.
+      BSP wait slots cover sleep, keyboard/COM1, child exit, TCP reads and
+      slow virtio descriptor reads. Check idle ticks in `tools/test_blocking.py`.
+- [ ] Extend disk waits to AHCI and USB and allow concurrent virtio requests.
 - [ ] Let APs run tasks: the run queue, `current_task` and the tick bookkeeping are BSP-only, and
       `syscall_kernel_rsp` is a single global, so it is wrong the moment a second CPU takes a
       syscall.

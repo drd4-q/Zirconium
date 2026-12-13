@@ -190,7 +190,7 @@ pub fn dispatch(frame: *isr.InterruptFrame, t: *task.Task) void {
             0x4111 => scheduler.fork(frame, a2, true), // VM | VFORK | SIGCHLD
             else => ret(frame, EINVAL),
         },
-        SYS_wait4 => wait4(frame, t, @bitCast(@as(u32, @truncate(a1))), a2, a3, a4),
+        SYS_wait4 => wait4(frame, @bitCast(@as(u32, @truncate(a1))), a2, a3, a4),
         SYS_execve => ret(frame, sysExecve(frame, t, a1, a2, a3)),
         SYS_exit, SYS_exit_group => {
             @import("process.zig").exitCurrent(@intCast(a1 & 0xFF));
@@ -561,8 +561,8 @@ fn sysIoctl(t: *task.Task, fd: u64, request: u64, arg_ptr: u64) isize {
 fn sysNanosleep(req_ptr: u64) isize {
     const secs = uaccess.readU64(req_ptr) orelse return EFAULT;
     const nsecs = uaccess.readU64(req_ptr + 8) orelse return EFAULT;
-    const ms = secs * 1000 + nsecs / 1_000_000;
-    if (ms > 0) timer.sleep(@intCast(@min(ms, 60_000)));
+    if (nsecs >= 1_000_000_000 or secs > 0x7fff_ffff) return EINVAL;
+    scheduler.sleepMs(secs * 1000 + (nsecs + 999_999) / 1_000_000);
     return 0;
 }
 
@@ -735,23 +735,14 @@ fn sysExecve(frame: *isr.InterruptFrame, t: *task.Task, path_ptr: u64, argv_ptr:
     return 0;
 }
 
-fn wait4(frame: *isr.InterruptFrame, parent: *task.Task, pid: i32, status: u64, options: u64, usage: u64) void {
-    var runnable: ?*task.Task = null;
-    for (scheduler.tasks[0..scheduler.task_count]) |*child| {
-        if (child.parent_id != scheduler.current_task) continue;
-        const id: i32 = @intCast(child.id + 1);
-        if (pid != -1 and pid != id) continue;
-        if (child.state != .finished) {
-            if (child.state == .ready) runnable = child;
-            continue;
-        }
-        if (usage != 0) @memset(uaccess.userSlice(usage, 144) orelse return ret(frame, EFAULT), 0);
-        const code: u32 = @bitCast(child.exit_code);
-        if (status != 0 and !uaccess.writeU32(status, (code & 255) << 8)) return ret(frame, EFAULT);
-        child.parent_id = -1;
-        return ret(frame, id);
-    }
-    const child = runnable orelse return ret(frame, -10);
-    if (options & 1 != 0) return ret(frame, 0);
-    scheduler.retryWait(frame, parent, child);
+fn wait4(frame: *isr.InterruptFrame, pid: i32, status: u64, options: u64, usage: u64) void {
+    if (pid != -1 and pid <= 0) return ret(frame, -10);
+    const result = scheduler.waitChild(if (pid == -1) -1 else pid - 1, options & 1 != 0) catch return ret(frame, -10);
+    const child = result orelse return ret(frame, 0);
+    const id: i32 = @intCast(child.id + 1);
+    if (usage != 0) @memset(uaccess.userSlice(usage, 144) orelse return ret(frame, EFAULT), 0);
+    const code: u32 = @bitCast(child.exit_code);
+    if (status != 0 and !uaccess.writeU32(status, (code & 255) << 8)) return ret(frame, EFAULT);
+    child.parent_id = -1;
+    return ret(frame, id);
 }

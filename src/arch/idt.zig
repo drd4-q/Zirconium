@@ -18,6 +18,7 @@ const IdtPtr = packed struct {
 };
 
 extern fn load_idt(ptr: u64) void;
+extern fn isr130() callconv(.naked) void;
 extern fn syscall_entry() callconv(.naked) void;
 extern fn win_thunk_entry() callconv(.naked) void;
 
@@ -196,6 +197,7 @@ pub fn init() void {
     // INT 0x80 syscall gate (DPL=3, so user code can call it)
     vga.write("  [IDT] Setting syscall gate 0x80...\n");
     serial.serialWrite("[IDT] Setting syscall gate 0x80...\n");
+    setEntry(0x82, @intFromPtr(&isr130)); // kernel-only scheduler yield
     setEntryDpl3(0x80, @intFromPtr(&syscall_entry));
 
     // INT 0x81: Win32 import thunk gate for PE executables (also DPL=3).

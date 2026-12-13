@@ -51,6 +51,25 @@ ISR_NOERR 28
 ISR_ERR   29
 ISR_ERR   30
 ISR_NOERR 31
+ISR_NOERR 130
+
+# Enter with IF clear. Every task has its own aligned interrupt stack.
+# rax survives both interrupt paths and points back to the syscall stack.
+.global park_on_stack
+park_on_stack:
+    movq %rsp, %rax
+    movq %rdi, %rsp
+    testb %sil, %sil
+    jnz 1f
+    int $0x82
+    jmp 2f
+1:
+    sti
+    hlt
+2:
+    cli
+    movq %rax, %rsp
+    ret
 
 .macro IRQ num, stub_num
 .global irq\num
