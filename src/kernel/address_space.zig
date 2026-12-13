@@ -7,7 +7,7 @@ const panic = @import("../system/panic.zig");
 extern const __kernel_start: u8;
 extern const __kernel_end: u8;
 
-pub const USER_BASE: u64 = 0x2000000; // User code starts at 32MB (after kernel)
+pub const USER_BASE: u64 = 0x3000000; // User code starts at 48MB (after kernel)
 pub const USER_STACK_TOP: u64 = 0x80000000; // 2GB - user stack top
 pub const USER_STACK_SIZE: u64 = 0x10000; // 64KB user stack
 
@@ -31,7 +31,7 @@ pub const AddressSpace = struct {
         // ELF loader can map user pages without corrupting the kernel's shared PDs.
         // We still inherit the kernel identity map (including LAPIC at 0xFEE00000)
         // by copying PDPT entries, but use separate PD for the 0-1GB range where
-        // user ELF lives (0x2000000), so kernel PDs are never modified.
+        // user ELF lives (0x3000000), so kernel PDs are never modified.
         const kernel_pml4_0 = current_pml4[0];
         if (kernel_pml4_0 & vmm.PAGE_PRESENT != 0) {
             const kernel_pdpt_phys = kernel_pml4_0 & vmm.PAGE_ADDR_MASK;
@@ -62,7 +62,7 @@ pub const AddressSpace = struct {
                 }
             }
 
-            // PDPT[0] covers 0-1GB (user ELF lives at 0x2000000 here).
+            // PDPT[0] covers 0-1GB (user ELF lives at 0x3000000 here).
             // Create a new PD (copy of kernel PD0) so ELF mapper can modify it
             // without affecting the kernel's own page directory.
             const kernel_pdpt0 = kernel_pdpt[0];
@@ -76,10 +76,9 @@ pub const AddressSpace = struct {
                     return null;
                 };
                 // Copy all PD0 entries from kernel (2MB identity-mapped pages)
-                @memcpy(@as([*]u8, @ptrFromInt(new_pd0_phys))[0..4096],
-                        @as([*]u8, @ptrFromInt(kernel_pd0_phys))[0..4096]);
+                @memcpy(@as([*]u8, @ptrFromInt(new_pd0_phys))[0..4096], @as([*]u8, @ptrFromInt(kernel_pd0_phys))[0..4096]);
                 // PDPT[0] covers 0-1GB, where the user ELF/PE image is loaded
-                // (0x0200_0000).  A private copy of the kernel's PD0 is needed
+                // (0x0300_0000).  A private copy of the kernel's PD0 is needed
                 // so the loader can split huge pages without touching the
                 // kernel's own tables.  The entries inside stay supervisor (the
                 // loader flags the pages it maps with PAGE_USER), so the
@@ -274,9 +273,8 @@ pub const AddressSpace = struct {
     pub fn switchTo(self: AddressSpace) void {
         asm volatile ("movq %[cr3], %%cr3"
             :
-            : [cr3] "r" (self.pml4_phys)
-            : .{ .memory = true }
-        );
+            : [cr3] "r" (self.pml4_phys),
+            : .{ .memory = true });
     }
 
     /// Physical address backing `vaddr` in this address space, or null when the

@@ -62,7 +62,27 @@ fn hasSignature(addr: usize, sig: []const u8) bool {
     return true;
 }
 
+// The loader's information block can be recycled after PMM initialization.
+// Retain the validated RSDP for both SMP discovery and later poweroff.
+var loader_rsdp: [36]u8 align(16) = @splat(0);
+var have_rsdp = false;
+
+pub fn offerRsdp(bytes: []const u8, extended: bool) void {
+    const addr = @intFromPtr(bytes.ptr);
+    if (bytes.len < 20 or !hasSignature(addr, "RSD PTR ") or !checksumOk(addr, 20)) return;
+    if (extended) {
+        if (bytes.len < 36 or bytes[15] < 2 or readU32(addr + 20) != 36 or !checksumOk(addr, 36)) return;
+        @memcpy(&loader_rsdp, bytes[0..36]);
+    } else {
+        if (have_rsdp or bytes[15] != 0) return;
+        @memcpy(loader_rsdp[0..20], bytes[0..20]);
+    }
+    have_rsdp = true;
+}
+
 fn findRsdp() ?usize {
+    if (have_rsdp) return @intFromPtr(&loader_rsdp);
+
     // 1. Search the EBDA (1 KB starting at the EBDA segment from BDA 0x40:0x0E / 0x40E)
     const ebda_ptr: *const volatile u16 = @ptrFromInt(0x40E);
     const ebda_seg: usize = ebda_ptr.*;
@@ -183,6 +203,7 @@ pub fn discover() bool {
         return false;
     };
     rsdp_address = rsdp;
+    if (have_rsdp) serial.serialWrite("[ACPI] Using Multiboot 2 RSDP\n");
 
     const revision = readU8(rsdp + 15);
     if (revision == 0) {

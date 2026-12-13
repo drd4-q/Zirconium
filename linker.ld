@@ -2,7 +2,9 @@ ENTRY(_start)
 
 SECTIONS
 {
-    . = 1M;
+    /* OVMF reserves ACPI NVS in the 8-9 MiB range. Limine needs one
+       contiguous usable range for the entire ELF, including BSS. */
+    . = 10M;
 
     .multiboot : ALIGN(4)
     {
@@ -11,9 +13,10 @@ SECTIONS
 
     .text : ALIGN(4K)
     {
-        *(.text)
+        *(.text .text.*)
     }
 
+    __exec_end = .;
     .rodata : ALIGN(4K)
     {
         *(.rodata)
@@ -41,6 +44,7 @@ SECTIONS
     }
 
     __kernel_end = __stack_top;
+    ASSERT(__kernel_end <= 48M, "Kernel overlaps embedded user images")
 
     /DISCARD/ :
     {

@@ -42,6 +42,11 @@ pub var stage_total: usize = 0;
 pub fn run(magic: u32, mbi_ptr: u32) noreturn {
     mb_magic = magic;
     mb_info = mbi_ptr;
+    const mb2 = @import("multiboot2.zig");
+    if (magic == mb2.magic) {
+        mb_info = mb2.convert(mbi_ptr) orelse @panic("Invalid Multiboot 2 information");
+        mb_magic = 0x2BADB002;
+    }
 
     stage_total = config.boot_stages.len;
     for (config.boot_stages) |stage| {

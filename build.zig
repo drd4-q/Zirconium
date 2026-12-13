@@ -81,7 +81,7 @@ pub fn build(b: *std.Build) void {
         .use_llvm = true, // Assemble the ring-3 FXSAVE64/SSE probe in Debug as well.
     });
     user_exe.entry = .{ .symbol_name = "_start" };
-    user_exe.image_base = 0x2000000;
+    user_exe.image_base = 0x3000000;
 
     // 2b. Second ring-3 task: a pure user-mode spinner used to prove that the
     //     scheduler preempts (it never blocks, so only a tick can switch away).
@@ -95,7 +95,7 @@ pub fn build(b: *std.Build) void {
         .use_llvm = true, // Assemble the ring-3 FXSAVE64/SSE probe in Debug as well.
     });
     user2_exe.entry = .{ .symbol_name = "_start" };
-    user2_exe.image_base = 0x2000000;
+    user2_exe.image_base = 0x3000000;
 
     // 2c. The guest driver for the hypervisor's own device.  It is a
     //     freestanding ring-3 program, exactly like the user tests, and it
@@ -109,7 +109,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     kvm_test_exe.entry = .{ .symbol_name = "_start" };
-    kvm_test_exe.image_base = 0x2000000;
+    kvm_test_exe.image_base = 0x3000000;
     // The protocol header is shared with the hypervisor: the guest driver
     // and the device it drives cannot disagree about the interface.
     kvm_test_exe.root_module.addAnonymousImport("kvm_proto", .{

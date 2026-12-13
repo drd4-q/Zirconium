@@ -14,12 +14,6 @@
 // halves, so in the high dword NX is bit 31.
 .set PAGE_NX_HI,   1 << 31
 
-// The kernel is linked at 1M (see linker.ld) and is a few MB.  NX applies to
-// ring 0 as well, so this many 2MB pages at the bottom of the identity map are
-// kept executable: 3 pages = 6MB, which covers the image, its page tables and
-// the low memory the loaders use.
-.set EXEC_PD_ENTRIES, 3
-
 .section .multiboot, "a", @progbits
     .align 4
     .long MAGIC
@@ -36,6 +30,19 @@
     .long 1024
     .long 768
     .long 32
+
+    // Multiboot 2 i386 entry. Keep the original MB1 header for older media.
+    .balign 8
+mb2_header:
+    .long 0xe85250d6, 0, mb2_end - mb2_header
+    .long -(0xe85250d6 + (mb2_end - mb2_header))
+    // Optional framebuffer, with the mode chosen by limine.conf.
+    .short 5, 1
+    .long 20, 0, 0, 0
+    .balign 8
+    .short 0, 0
+    .long 8
+mb2_end:
 
 .section .data, "aw", @progbits
     .align 4
@@ -127,20 +134,18 @@ _start:
     decl %ecx
     jnz .fill_pds
 
-    // NX is *not* privilege-dependent: an instruction fetch from an NX page
-    // faults in ring 0 too.  The kernel image is linked at 1M and lives in the
-    // identity map, so the first EXEC_MB megabytes must stay executable; only
-    // everything above that is marked non-executable.  User programs are mapped
-    // explicitly by the loaders and are unaffected either way.
-    //
-    // Loop the first EXEC_PD_ENTRIES 2MB entries of PD0 and clear NX there.
-    movl $EXEC_PD_ENTRIES, %ecx
-    leal pd_table_0, %edi
-    xorl %edx, %edx                 // edx = 0 -> clears bit 63 (NX)
+    // Keep the AP trampoline and only the huge pages containing kernel
+    // code executable. The linker places the kernel on a 2 MiB boundary.
+    movl $0, pd_table_0 + 4
+    movl $__kernel_start, %eax
+    shrl $21, %eax
+    leal pd_table_0(,%eax,8), %edi
+    movl $__exec_end, %ecx
+    addl $0x1fffff, %ecx
+    shrl $21, %ecx
+    subl %eax, %ecx
 .clear_exec_nx:
-    movl (%edi), %eax               // keep the physical address, drop NX
-    movl %eax, (%edi)
-    movl %edx, 4(%edi)
+    movl $0, 4(%edi)
     addl $8, %edi
     decl %ecx
     jnz .clear_exec_nx

@@ -125,6 +125,7 @@ multi-controller USB, and — when `disk.img` exists — one with
 | `tools/test_fat32_format.py` | Formats a whole disk and an MBR partition in QEMU, checks directory/LFN operations, then verifies each volume with `fsck.fat -n` and `mcopy`. Run against a production ISO. |
 | `tools/test_fat32_log.py` | Boots a FAT32 image and checks mount, `KERNEL.LOG`, nested dirs, multi-cluster append/copy. |
 | `tools/test_poweroff.py` | Checks that guest `poweroff` exits QEMU on `pc` and `q35` with BIOS and optional OVMF. Use a production ISO. |
+| `tools/test_acpi_smp.py --ovmf-code CODE.fd --ovmf-vars VARS.fd` | Boots the production ISO with four CPUs under SeaBIOS and OVMF. Checks RSDP discovery, AP startup and the shell prompt. |
 | `tools/test_boot_modules.py` | Compares module sizes and SHA-256 from guest serial with host files. Accepts production ISOs built from the same kernel and optional OVMF firmware. |
 | `tools/test_gpt.py` | Replaces a partition table in QEMU, checks live rediscovery and verifies the image with `sgdisk -v`. Run against a production ISO. |
 | `tools/test_disk_safety.py` | Boots `kernel.iso` with temporary disks, checks `lsblk`, confirmation and mount refusal, compares SHA-256 hashes, and injects write/cache-flush errors. The optional `--case timeout` requires QEMU blkdebug with `delay-ns` support. |
@@ -169,7 +170,7 @@ zig run --dep hidreport -Mroot=tools/test_hid_report.zig -Mhidreport=src/drivers
 `build.zig` runs the host tool `tools/bin2zig.zig` five times, turning binaries into Zig
 byte arrays injected as anonymous modules:
 
-- `user_test_bin` ← `src/user/test.zig` built as a freestanding ELF (`image_base = 0x2000000`,
+- `user_test_bin` ← `src/user/test.zig` built as a freestanding ELF (`image_base = 0x3000000`,
   entry `_start`). With `-Dselftest=true`, `kernel/init.zig` registers it via
   `scheduler.addElfUserTask`, so it runs in ring 3 **before the shell** and exercises
   write/socket/connect/send/recv/brk; production builds skip only this automatic task, while
@@ -187,13 +188,21 @@ Editing any of those sources retriggers codegen on the next `zig build`; no manu
 
 ## The bootloader: Limine
 
-GRUB is gone. **Limine 8.7.0** replaces it, and the kernel still speaks **Multiboot 1** to
-it — so the contract between bootloader and kernel did not change: `src/entry.S` is
-untouched, still receives `EAX = 0x2BADB002` and `EBX` = the Multiboot info block, and
-the framebuffer still arrives in mbi bit 12. Only the thing that loads the kernel changed.
+**Limine 8.7.0** loads the kernel via Multiboot 2. The 32-bit entry in
+`src/entry.S` accepts both MB2 (EAX = 0x36D76289) and legacy MB1 (0x2BADB002).
+EBX points to the information block. Before the first boot stage,
+`src/kernel/multiboot2.zig` converts the memory map, modules and RGB framebuffer
+to the MB1 layout used internally. The adapter supports up to 1024 memory
+ranges and 256 modules. Rebuild the ISO after changing protocols since
+the test runner can patch just the kernel and leave an older config in place.
+
+The kernel starts at 10 MiB because OVMF can reserve ACPI NVS between 8 and
+9 MiB and Limine checks the entire ELF span including BSS. Keep the base
+2 MiB aligned. The linker checks that the kernel ends before the embedded
+ring-3 images at 48 MiB.
 
 - **`limine.conf`** (repo root) is the bootloader's configuration. It matters:
-  - `protocol: multiboot1` — the protocol the kernel speaks. `path:` is where the kernel
+  - `protocol: multiboot2` — the protocol the kernel speaks. `path:` is where the kernel
     image lives.
   - `path: boot():/boot/kernel.bin` — `boot():` means "the volume/partition that holds
     this config file", which is why the *same* line works for the ISO (config at the root)
@@ -424,9 +433,9 @@ share one 8 KiB scratch area outside the stack. The formatter and string handler
 separate frames so their calls leave room for `cFormat` and VFS work in Debug builds.
 
 **NX / user isolation:** `entry.S` sets EFER.NXE (bit 11) and marks the identity map
-non-executable through PTE bit 63. **NX is not privilege-dependent**, so the first
-`EXEC_PD_ENTRIES` (6 MB) 2 MB pages stay executable for the kernel image and its page
-tables — raise that constant if the kernel outgrows it. `AddressSpace.create()` no longer
+non-executable through PTE bit 63. The AP trampoline's
+first 2 MiB page and the pages covering `__kernel_start` through
+`__exec_end` stay executable. `AddressSpace.create()` no longer
 ORs `PAGE_USER` into the inherited kernel PDPT/PD0 entries: doing so handed every task the
 entire low 64 GB as read/write user memory. User segments are mapped explicitly by the
 loaders and are executable (data segments too; a W^X split is not implemented).
@@ -443,8 +452,10 @@ ICR encoding makes APs silently never come online — the only signal is the mis
 **Poweroff:** The kernel tries ACPI FADT/DSDT first. If that path does not power
 off a QEMU guest, it verifies the `fw_cfg` signature and reads the enabled PIIX4
 or ICH9 power-management I/O base from PCI before writing PM1_CNT. OVMF can
-assign a different base from SeaBIOS. The legacy Multiboot 1 path can still
-miss the UEFI RSDP, so the QEMU fallback does not enable ACPI-based SMP there.
+assign a different base from SeaBIOS. SMP and poweroff share the firmware
+RSDP copied from MB2 ACPI tags before PMM allocation. Prefer the validated
+ACPI 2.0 tag (15) over ACPI 1.0 (14). If neither is usable, scan the EBDA
+and legacy BIOS range.
 
 ## Foreign binaries (binfmt personalities)
 

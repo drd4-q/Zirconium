@@ -261,6 +261,6 @@
 - [x] APIC timer (initialized for IPIs/EOI; LAPIC timer masked, PIT drives the 100 Hz tick + sleep)
 - [x] ACPI support
 - [x] Power off QEMU pc and q35 under BIOS and OVMF using the chipset PM base as a fallback.
-- [ ] Receive the firmware RSDP explicitly on UEFI so ACPI table discovery and SMP work without a legacy BIOS scan.
+- [x] Receive and validate the firmware RSDP via Limine Multiboot 2. Verify AP startup under OVMF and SeaBIOS with `tools/test_acpi_smp.py`.
 - [x] USB driver (xHCI/EHCI/UHCI host controllers, HID, Wi-Fi adapter)
 - [x] GUI / window manager (framebuffer desktop, XOR mouse cursor, draggable/focusable windows, `gui` command)

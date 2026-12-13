@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
 """Build a bootable ISO for the Zirconium kernel.
 
-Limine replaces GRUB as the bootloader.  The kernel still speaks Multiboot 1
-(the protocol GRUB used to speak), so `src/entry.S` is unchanged: it still
-receives EAX = 0x2BADB002 and EBX = the Multiboot info block.
+Limine uses Multiboot 2 to pass the firmware RSDP to the kernel.
 
 The ISO is a BIOS+UEFI hybrid:
 
