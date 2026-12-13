@@ -88,6 +88,7 @@ var history_len: [HISTORY_SIZE]usize = undefined;
 var history_count: usize = 0;
 var history_pos: i32 = -1;
 
+const installed = @import("system/installed.zig");
 const env = @import("system/env.zig");
 const fat16 = @import("fs/fat16.zig");
 const fat32 = @import("fs/fat32.zig");
@@ -170,6 +171,8 @@ const command_table = [_]CmdEntry{
     .{ .name = "hexdump", .run = files.cmdHexdump },
     .{ .name = "mkfs", .run = runMkfs },
     .{ .name = "mkgpt", .run = runMkgpt },
+    .{ .name = "settings", .run = installed.command, .feature = .fat32 },
+    .{ .name = "update", .run = runUpdate, .feature = .fat32 },
     .{ .name = "install", .run = runInstall, .feature = .fat32 },
     .{ .name = "lsblk", .run = runLsblk },
     .{ .name = "df", .run = runDf },
@@ -185,6 +188,11 @@ pub fn run() void {
     root.serial.serialWrite("[SHELL] run: enter\n");
     kb.init();
     root.serial.serialWrite("[SHELL] run: keyboard ready\n");
+    if (config.features.fat32) installed.start(readLineEnhanced) catch |err| {
+        root.serial.serialWrite("[SYSTEM] Settings unavailable: ");
+        root.serial.serialWrite(@errorName(err));
+        root.serial.serialWrite("\n");
+    };
     if (config.boot_gui and config.features.gui) {
         root.serial.serialWrite("[GUI] Starting at boot\n");
         gui.run();
@@ -232,7 +240,11 @@ pub fn run() void {
         };
         vga.write("  Network: ");
         vga.write(nic_name);
-        vga.write(", IP: 10.0.2.15, GW: 10.0.2.2\n");
+        vga.write(", IP: ");
+        net.printIp(net.our_ip);
+        vga.write(", GW: ");
+        net.printIp(net.gateway_ip);
+        vga.write("\n");
     } else {
         vga.write("  Network: none\n");
     }
@@ -240,6 +252,9 @@ pub fn run() void {
 
     vga.write("\n");
 
+    if (config.features.fat32) {
+        if (installed.autostart()) |line| execute(line);
+    }
     while (true) {
         vga.setColor(.light_green, .black);
         // The prompt names the focused machine: this console supervises the
@@ -525,6 +540,10 @@ fn runMkfs(args: []const u8) void {
     vga.write(" format complete\n");
 }
 
+fn runUpdate(args: []const u8) void {
+    if (config.features.fat32) @import("programs/update.zig").run(args, confirmDiskWrite);
+}
+
 fn runInstall(args: []const u8) void {
     if (config.features.fat32) @import("programs/install.zig").run(args, confirmDiskWrite);
 }
@@ -719,6 +738,7 @@ fn cmdHalt(_: []const u8) void {
 }
 fn cmdReboot(_: []const u8) void {
     klog.flush();
+    if (config.features.fat32 and installed.active and !fat32.sync()) return installed.report(error.FlushFailed);
     vga.setColor(.yellow, .black);
     vga.write("\n  Rebooting...\n");
     @import("arch/power.zig").reboot();
@@ -726,6 +746,7 @@ fn cmdReboot(_: []const u8) void {
 
 fn cmdPoweroff(_: []const u8) void {
     klog.flush();
+    if (config.features.fat32 and installed.active and !fat32.sync()) return installed.report(error.FlushFailed);
     vga.write("Powering off...\n");
     @import("arch/power.zig").poweroff();
     vga.write("Firmware did not power off the machine.\n");
@@ -996,30 +1017,17 @@ fn cmdResolution(args: []const u8) void {
         return;
     }
 
-    // Parse WxH
-    var w: u32 = 0;
-    var h: u32 = 0;
-    var found_x = false;
-    for (args) |ch| {
-        if (ch == 'x' or ch == 'X') {
-            found_x = true;
-        } else if (ch >= '0' and ch <= '9') {
-            if (!found_x) {
-                w = w * 10 + @as(u32, ch - '0');
-            } else {
-                h = h * 10 + @as(u32, ch - '0');
-            }
-        }
-    }
+    const usage = "  Usage: resolution <width>x<height>\n";
+    const sep = std.mem.indexOfAny(u8, args, "xX") orelse return vga.write(usage);
+    const w = std.fmt.parseInt(u32, args[0..sep], 10) catch return vga.write(usage);
+    const h = std.fmt.parseInt(u32, args[sep + 1 ..], 10) catch return vga.write(usage);
+    if (w == 0 or h == 0) return vga.write(usage);
 
-    if (w == 0 or h == 0 or !found_x) {
-        vga.setColor(.light_red, .black);
-        vga.write("  Usage: resolution <width>x<height>\n");
-        vga.setColor(.white, .black);
-        return;
+    if (config.features.fat32 and installed.active) {
+        installed.saveResolution(w, h) catch |err| return installed.report(err);
     }
-
-    const exact = vga_fb.setViewport(w, h);
+    vga.setResolution(w, h);
+    const exact = vga_fb.fb_width == w and vga_fb.fb_height == h;
     if (exact) {
         vga.setColor(.light_green, .black);
     } else {

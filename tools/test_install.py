@@ -24,6 +24,15 @@ def modules(log):
     return result
 
 
+def first_boot(guest, hostname="zirconium", network="static"):
+    log = guest.read_until(b"[SETUP] Machine name [zirconium]: ")
+    log += guest.command(hostname, b"[SETUP] Network dhcp/static [static]: ")
+    log += guest.command(network)
+    assert b"[SETUP] Saved" in log, log[-1600:]
+    guest.command("console serial on")
+    return log
+
+
 def test(args, directory, profile):
     target = directory / "target.img"
     with target.open("wb") as image:
@@ -47,7 +56,7 @@ def test(args, directory, profile):
         assert sha(target) == before
         guest.command(command, b"Type yes: ")
         output = guest.command("yes")
-        assert b"SHA-256 verified for all 3 files. UEFI installation complete" in output, output
+        assert b"SHA-256 verified for all installed files. UEFI installation complete" in output, output
         print(f"[OK] {profile}: capacity, cancellation, GPT, FAT32 and SHA-256")
         assert b"select a whole disk" in guest.command(command + "p1")
         guest.poweroff()
@@ -55,8 +64,10 @@ def test(args, directory, profile):
 
     # A clean variable store proves the default EFI path works without NVRAM.
     with Guest(None, drive(target, "target"), devices + firmware(args, directory), timeout=60) as guest:
-        log = guest.ready()
-        assert modules(log) == source, log[-1400:]
+        log = first_boot(guest)
+        # The installed menu is prefixed with the GPT disk ID.
+        assert modules(log)[:2] == source[:2], log[-1400:]
+        assert b"[SYSTEM] Host zirconium" in log, log[-1400:]
         assert b"[FAT32] Mounted" in log, log[-1400:]
         output = guest.command(f"install {name}")
         assert b"mounted filesystem" in output, output

@@ -74,6 +74,8 @@
 - [x] VFS path resolution (relative paths, CWD, makeRelPath)
 - [x] cd/ls fix for /etc, /dev, /tmp
 - [x] Format an explicitly selected FAT16 device or partition with `mkfs`. Check overlapping mounts and report I/O errors to the caller.
+- [x] Bind installed FAT32 `/bin`, `/home` and `/etc`. Persist hostname, network mode, viewport and autostart through the first-boot wizard and `settings`.
+- [x] Stage kernel updates with SHA-256 readback, keep the previous Limine entry and test disk-only reboots in `tools/test_persistence.py`.
 - [x] Install Zirconium with `install <disk>` on UEFI virtio, SATA/AHCI and USB disks. Verify all three files by SHA-256 and boot without the ISO in `tools/test_install.py`.
 - [x] Write and rescan a single-ESP GPT with `mkgpt <disk>`. Validate both copies with `sgdisk -v`.
 - [x] Flush write caches through AHCI, transitional virtio-blk and USB mass storage. Test image selection and injected I/O errors in QEMU.

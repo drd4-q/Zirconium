@@ -131,6 +131,7 @@ multi-controller USB, and — when `disk.img` exists — one with
 | `tools/test_fat32_log.py` | Boots a FAT32 image and checks mount, `KERNEL.LOG`, nested dirs, multi-cluster append/copy. |
 | `tools/test_poweroff.py` | Checks that guest `poweroff` exits QEMU on `pc` and `q35` with BIOS and optional OVMF. Use a production ISO. |
 | `tools/test_acpi_smp.py --ovmf-code CODE.fd --ovmf-vars VARS.fd` | Boots the production ISO with four CPUs under SeaBIOS and OVMF. Checks RSDP discovery, AP startup and the shell prompt. |
+| `tools/test_persistence.py --ovmf-code CODE.fd --ovmf-vars VARS.fd [--check-menu]` | Use a production ISO and its matching kernel. Tests setup, FAT32 files, DHCP, viewport, autostart and two kernel rotations. The optional Unix monitor drives Limine 8.7's previous entry with keyboard input. |
 | `tools/test_install.py --ovmf-code CODE.fd --ovmf-vars VARS.fd --profile all --errors` | Installs from a production ISO onto temporary virtio, AHCI and USB images. Boots without the ISO, checks module hashes and exercises refusal and error paths. |
 | `tools/test_boot_modules.py` | Compares module sizes and SHA-256 from guest serial with host files. Accepts production ISOs built from the same kernel and optional OVMF firmware. |
 | `tools/test_gpt.py` | Replaces a partition table in QEMU, checks live rediscovery and verifies the image with `sgdisk -v`. Run against a production ISO. |
@@ -252,6 +253,38 @@ ring-3 images at 48 MiB.
   none of it — copy `kernel.iso` onto it.
 - **The ISO is BIOS+UEFI hybrid**, so one image boots real hardware either way. The BIOS
   path is the default in the QEMU harnesses. The module test also accepts OVMF for UEFI.
+
+## Installed systems
+
+- A fresh `install` prefixes the menu with `# zirconium-esp <id> A`. The ID
+  is the hex encoding of the GPT disk GUID bytes in on-disk order. The
+  loader supplies that menu as a module. FAT32 selects the matching GPT
+  partition ahead of ZLOG. A live ISO has no such prefix and never runs
+  settings or autostart from an attached disk. Older unmarked installations
+  do not activate these features.
+- At shell startup `src/system/installed.zig` binds the ESP's `/bin`, `/home`
+  and `/etc` into the VFS. Other root paths remain on ramfs. The installer
+  seeds `/bin/user_test` and a first-boot marker in `/etc/zirconium.conf`.
+  The wizard reads keyboard or COM1, validates the hostname, and offers
+  DHCP or the static defaults from the kernel configuration. It replaces
+  the marker with the settings file. The hostname is also in `/etc/hostname`
+  and `$HOSTNAME`. `$HOME` is `/home`.
+- `settings` prints the stored values. Examples include `settings hostname atlas`,
+  `settings network dhcp`, `settings network static`, `resolution 800x600`,
+  `settings autostart set READY=yes`, and `settings autostart off`.
+  The viewport is bounded by the Limine video mode. One startup command runs
+  through the normal shell dispatcher before the prompt. The shell expands
+  variables when the setting is entered. Reboot to apply network and startup changes.
+- `update` on a new UEFI ISO uses its kernel module for the mounted installation.
+  On disk it reads `/home/kernel.bin`. `update <path>` selects a VFS file
+  (up to 64 MiB). Use trusted images. The ELF and Multiboot 2 checks and
+  SHA-256 readback do not authenticate a publisher. Confirm with `yes`.
+  The installer uses `/boot/kernel.bin` and `/boot/kernel2.bin` in turn.
+  It stages a contiguous FAT chain, flushes and verifies it before switching
+  the directory entry, then replaces `limine.conf` with a generated menu.
+  Custom menu edits are overwritten. The menu waits three seconds and lists
+  the previous default second. This is not a journaled transaction. A lost
+  write or power failure can still require recovery from the ISO.
 
 ## Boot time
 
@@ -730,7 +763,8 @@ serial log, the way the other drivers in the tree do.
   `install <disk>` requires a Multiboot 2 EFI64 system table tag. Boot the
   production ISO under UEFI. Use `lsblk` to select a whole unmounted virtio,
   AHCI or USB disk. After an exact `yes` the command replaces the GPT, formats
-  the ESP and writes the three boot modules. It flushes, resolves the paths
+  the ESP and writes the boot payloads, a disk-specific menu and initial system files.
+  It flushes, resolves the paths
   again and hashes the files from disk. Failures stop at the reported step
   and can leave a partially written disk. The synchronous FAT32 population
   code temporarily switches volume geometry and restores it before returning.

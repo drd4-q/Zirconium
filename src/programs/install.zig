@@ -6,7 +6,9 @@ const partition = @import("../fs/partition.zig");
 const fat32 = @import("../fs/fat32.zig");
 const modules = @import("../kernel/boot_modules.zig");
 
-fn payload(name: []const u8) ![]const u8 {
+var menu: [16384]u8 = undefined;
+
+pub fn payload(name: []const u8) ![]const u8 {
     var found: ?[]const u8 = null;
     for (modules.list()) |mod| {
         if (!std.mem.eql(u8, name, mod.name)) continue;
@@ -42,10 +44,20 @@ pub fn run(args: []const u8, confirm: *const fn () bool) void {
     if (!std.mem.startsWith(u8, name, "virtio-blk") and !std.mem.startsWith(u8, name, "ahci") and
         !std.mem.startsWith(u8, name, "usb-disk")) return vga.write("install: unsupported disk type\n");
 
-    const files = [_]fat32.EspFile{
+    const source = payload("limine.conf") catch |err| return fail("limine.conf", err);
+    const header_len = fat32.id_prefix.len + 32 + 3;
+    if (source.len > menu.len - header_len) return fail("limine.conf", error.TooLarge);
+    const reinstall = fat32.bootSystemId() != null;
+    if (std.mem.indexOf(u8, source, "path: boot():/boot/kernel.bin") == null)
+        return fail("limine.conf", error.InvalidMenu);
+    @memcpy(menu[header_len..][0..source.len], source);
+    var files = [_]fat32.EspFile{
         .{ .path = "/EFI/BOOT/BOOTX64.EFI", .bytes = payload("BOOTX64.EFI") catch |err| return fail("BOOTX64.EFI", err) },
-        .{ .path = "/limine.conf", .bytes = payload("limine.conf") catch |err| return fail("limine.conf", err) },
+        .{ .path = "/limine.conf", .bytes = menu[0 .. header_len + source.len] },
         .{ .path = "/boot/kernel.bin", .bytes = payload("kernel.bin") catch |err| return fail("kernel.bin", err) },
+        .{ .path = "/bin/user_test", .bytes = &@import("user_test_bin").data },
+        .{ .path = "/etc/zirconium.conf", .bytes = "first-boot\n" },
+        .{ .path = "/etc/os-release", .bytes = "NAME=Zirconium\nPRETTY_NAME=\"Zirconium OS\"\nID=zirconium\n" },
     };
     fat32.checkEspSpace(esp_sectors, &files) catch |err| return fail("FAT32 capacity", err);
     const registration = dev.registration;
@@ -62,10 +74,13 @@ pub fn run(args: []const u8, confirm: *const fn () bool) void {
         return vga.write("install: disk changed\n");
     vga.write("install: writing GPT\n");
     const esp = partition.writeEspGpt(disk) catch |err| return fail("GPT", err);
+    const guid = fat32.diskId(disk) orelse return fail("GPT", error.ReadGuidFailed);
+    _ = std.fmt.bufPrint(menu[0..header_len], fat32.id_prefix ++ "{s} A\n", .{guid}) catch unreachable;
+    if (reinstall) files[1].bytes = @import("update.zig").menu(&menu, guid, 'A', false) catch |err| return fail("limine.conf", err);
     vga.write("install: formatting FAT32\n");
     fat32.format(&esp.block_dev) catch |err| return fail("FAT32 format", err);
     vga.write("install: copying and verifying files\n");
     var step: []const u8 = undefined;
     fat32.populateEsp(&esp.block_dev, &files, &step) catch |err| return fail(step, err);
-    vga.write("install: SHA-256 verified for all 3 files. UEFI installation complete.\n");
+    vga.write("install: SHA-256 verified for all installed files. UEFI installation complete.\n");
 }

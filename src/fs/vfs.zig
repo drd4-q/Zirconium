@@ -43,6 +43,7 @@ pub const FileSystem = struct {
     name: [16]u8,
     mount_point: [64]u8,
     mount_point_len: usize,
+    keep_prefix: bool = false,
     @"opaque": ?*anyopaque,
 
     // Function pointers
@@ -111,6 +112,7 @@ pub fn mount(name: []const u8, mount_point: []const u8, fs: *FileSystem) bool {
         if (i < 63) mounts[mount_count].mount_point[i] = ch;
     }
     mounts[mount_count].mount_point_len = mount_point.len;
+    mounts[mount_count].keep_prefix = false;
 
     mounts[mount_count].@"opaque" = fs.@"opaque";
     mounts[mount_count].openFn = fs.openFn;
@@ -132,6 +134,26 @@ pub fn mount(name: []const u8, mount_point: []const u8, fs: *FileSystem) bool {
     serial.serialWrite(mount_point);
     serial.serialWrite("\n");
 
+    return true;
+}
+
+/// Bind same-named subtrees of an existing filesystem at the root.
+/// Keep the prefix for operations, so /home/x maps to /home/x on disk.
+pub fn bindSubtrees(source: []const u8, paths: []const []const u8) bool {
+    const fs = findMount(source) orelse return false;
+    if (fs.mount_point_len != source.len or mount_count + paths.len > MAX_MOUNTS) return false;
+    for (paths) |path| {
+        const st = fs.statFn(fs, path) orelse return false;
+        if (st.file_type != .directory or isMountedAt(path)) return false;
+    }
+    const start = mount_count;
+    for (paths) |path| {
+        if (!mount(std.mem.sliceTo(&fs.name, 0), path, fs)) {
+            mount_count = start;
+            return false;
+        }
+        mounts[mount_count - 1].keep_prefix = true;
+    }
     return true;
 }
 
@@ -257,8 +279,9 @@ fn resolvePath(path: []const u8) []const u8 {
 
 // Build a relative path within a FS that always starts with '/'
 var rel_path_buf: [256]u8 = undefined;
-fn makeRelPath(resolved: []const u8, mount_point_len: usize) []const u8 {
-    const suffix = resolved[mount_point_len..];
+fn makeRelPath(resolved: []const u8, fs: *const FileSystem) []const u8 {
+    if (fs.keep_prefix) return resolved;
+    const suffix = resolved[fs.mount_point_len..];
     if (suffix.len == 0 or suffix[0] == '/') {
         return suffix;
     }
@@ -280,7 +303,7 @@ pub fn open(path: []const u8, flags: OpenFlags) ?*FileHandle {
     };
 
     // Get relative path within mount (always starts with '/')
-    const rel_path = makeRelPath(resolved, fs.mount_point_len);
+    const rel_path = makeRelPath(resolved, fs);
 
     const handle = fs.openFn(fs, rel_path, flags) orelse return null;
 
@@ -334,7 +357,7 @@ pub fn readdirFrom(path: []const u8, cursor: usize, entries: []DirEntry) usize {
     if (entries.len == 0) return 0;
     const resolved = resolvePath(path);
     const fs = findMount(resolved) orelse return 0;
-    const rel_path = makeRelPath(resolved, fs.mount_point_len);
+    const rel_path = makeRelPath(resolved, fs);
     const count = fs.readdirFn(fs, rel_path, &readdir_scratch);
     if (cursor >= count) return 0;
     const result_count = @min(entries.len, count - cursor);
@@ -349,21 +372,21 @@ pub fn readdir(path: []const u8, entries: []DirEntry) usize {
 pub fn mkdir(path: []const u8) bool {
     const resolved = resolvePath(path);
     const fs = findMount(resolved) orelse return false;
-    const rel_path = makeRelPath(resolved, fs.mount_point_len);
+    const rel_path = makeRelPath(resolved, fs);
     return fs.mkdirFn(fs, rel_path);
 }
 
 pub fn unlink(path: []const u8) bool {
     const resolved = resolvePath(path);
     const fs = findMount(resolved) orelse return false;
-    const rel_path = makeRelPath(resolved, fs.mount_point_len);
+    const rel_path = makeRelPath(resolved, fs);
     return fs.unlinkFn(fs, rel_path);
 }
 
 pub fn stat(path: []const u8) ?StatInfo {
     const resolved = resolvePath(path);
     const fs = findMount(resolved) orelse return null;
-    const rel_path = makeRelPath(resolved, fs.mount_point_len);
+    const rel_path = makeRelPath(resolved, fs);
     return fs.statFn(fs, rel_path);
 }
 

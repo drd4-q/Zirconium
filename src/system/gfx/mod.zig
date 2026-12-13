@@ -253,7 +253,7 @@ pub fn scrollForwardText(lines: usize) void {
 
 /// Resize the drawable viewport of the framebuffer.
 pub fn setResolution(w: u32, h: u32) void {
-    fb.setViewport(w, h);
+    _ = fb.setViewport(w, h);
     if (fb.active) {
         console.setSurface(fb.surface());
     }

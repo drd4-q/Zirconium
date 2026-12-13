@@ -679,9 +679,10 @@ fn fat32Read(fs: *vfs.FileSystem, handle: *vfs.FileHandle, buf: []u8) usize {
     const cluster_size = @as(u64, volume.sectors_per_cluster) * SECTOR_SIZE;
     var pos = handle.offset;
     var written: usize = 0;
+    if (wanted == 0) return 0;
+    var current = clusterAtIndex(fi.first_cluster, @intCast(pos / cluster_size), false) orelse return 0;
     while (written < wanted) {
-        const cluster_index: u32 = @intCast(pos / cluster_size);
-        const current = clusterAtIndex(fi.first_cluster, cluster_index, false) orelse break;
+        if (written != 0 and pos % cluster_size == 0) current = nextCluster(current) orelse break;
         const in_cluster: usize = @intCast(pos % cluster_size);
         const sector_in_cluster = in_cluster / SECTOR_SIZE;
         const within: usize = in_cluster % SECTOR_SIZE;
@@ -933,6 +934,9 @@ fn tryMount(dev: *blockdev.BlockDevice, mount_point: []const u8) bool {
 
 pub fn init() void {
     if (fs_mounted) return;
+    // The installed Limine config identifies its GPT. Prefer that partition
+    // over a log volume or another installation, regardless of PCI order.
+    const boot_id = bootSystemId();
     var fallback_dev: ?*blockdev.BlockDevice = null;
     var fallback_point: []const u8 = "";
     var i: usize = 0;
@@ -945,6 +949,16 @@ pub fn init() void {
         else
             null;
         if (point == null or !probeVolume(dev)) continue;
+
+        if (boot_id) |id| {
+            const candidate = systemId() orelse continue;
+            if (std.mem.eql(u8, &id, &candidate)) {
+                fallback_dev = dev;
+                fallback_point = point.?;
+                break;
+            }
+            continue;
+        }
 
         // Prefer a deliberately labelled log volume. If no label exists,
         // retain the first valid FAT32 volume for backwards compatibility.
@@ -1094,7 +1108,7 @@ pub const EspFile = struct {
     bytes: []const u8,
 };
 
-const esp_dirs = [_][]const u8{ "/EFI", "/EFI/BOOT", "/boot" };
+const esp_dirs = [_][]const u8{ "/EFI", "/EFI/BOOT", "/boot", "/bin", "/home", "/etc" };
 
 pub fn checkEspSpace(sectors: u64, files: []const EspFile) !void {
     const layout = layoutFor(std.math.cast(u32, sectors) orelse return error.UnsupportedGeometry, 0) orelse return error.UnsupportedGeometry;
@@ -1136,13 +1150,19 @@ pub fn populateEsp(dev: *blockdev.BlockDevice, files: []const EspFile, step: *[]
     }
 }
 
-// On an empty volume allocate consecutive clusters in one forward pass.
-// Rewalking the chain for every sector is quadratic for multi-MiB kernels.
 fn writeFreshFile(file: EspFile) !void {
     const parent = resolvePath(file.path) orelse return error.PathNotFound;
     const first = volume.next_alloc_hint;
+    try writeRun(first, file.bytes);
+    const entry = createDirEntry(parent.dir_cluster, parent.name, 0x20, first) orelse return error.CreateEntryFailed;
+    if (!updateFileEntry(&.{ .slot = entry.slot, .first_cluster = first, .file_size = @intCast(file.bytes.len) }))
+        return error.UpdateEntryFailed;
+}
+
+// Write consecutive clusters in one forward pass, without publishing a name.
+fn writeRun(first: u32, bytes: []const u8) !void {
     const cluster_bytes = @as(usize, volume.sectors_per_cluster) * SECTOR_SIZE;
-    const count: u32 = @intCast((file.bytes.len + cluster_bytes - 1) / cluster_bytes);
+    const count: u32 = @intCast((bytes.len + cluster_bytes - 1) / cluster_bytes);
     if (count > volume.cluster_count + 2 - first) return error.NoSpace;
     const end = first + count;
     var cluster = first;
@@ -1162,7 +1182,7 @@ fn writeFreshFile(file: EspFile) !void {
     }
     volume.next_alloc_hint = end;
 
-    var remaining = file.bytes;
+    var remaining = bytes;
     for (0..@as(usize, count) * volume.sectors_per_cluster) |i| {
         var sector: [SECTOR_SIZE]u8 = @splat(0);
         const n = @min(remaining.len, sector.len);
@@ -1170,9 +1190,6 @@ fn writeFreshFile(file: EspFile) !void {
         if (!writeSector(clusterToSector(first) + i, &sector)) return error.WriteFailed;
         remaining = remaining[n..];
     }
-    const entry = createDirEntry(parent.dir_cluster, parent.name, 0x20, first) orelse return error.CreateEntryFailed;
-    if (!updateFileEntry(&.{ .slot = entry.slot, .first_cluster = first, .file_size = @intCast(file.bytes.len) }))
-        return error.UpdateEntryFailed;
 }
 
 fn verifyFile(file: EspFile) !void {
@@ -1180,10 +1197,14 @@ fn verifyFile(file: EspFile) !void {
     const entry = (try lookup(parent.dir_cluster, parent.name)) orelse return error.VerifyEntryFailed;
     if (entryAttr(&entry.raw) & ATTR_DIRECTORY != 0 or entrySize(&entry.raw) != file.bytes.len)
         return error.VerifySizeFailed;
+    try verifyChain(entryFirst(&entry.raw), file.bytes);
+}
+
+fn verifyChain(first: u32, bytes: []const u8) !void {
     const Sha = std.crypto.hash.sha2.Sha256;
     var hash = Sha.init(.{});
-    var cluster = entryFirst(&entry.raw);
-    var left = file.bytes.len;
+    var cluster = first;
+    var left = bytes.len;
     while (left > 0) {
         const link = fatEntry(cluster) orelse return error.VerifyFatFailed;
         for (0..volume.sectors_per_cluster) |i| {
@@ -1198,6 +1219,93 @@ fn verifyFile(file: EspFile) !void {
         cluster = link;
     }
     var expected: [32]u8 = undefined;
-    Sha.hash(file.bytes, &expected, .{});
+    Sha.hash(bytes, &expected, .{});
     if (!std.mem.eql(u8, &expected, &hash.finalResult())) return error.Sha256Mismatch;
+}
+
+// The installer prefixes limine.conf with the disk GUID. The copy supplied
+// by the loader distinguishes booting the installed system from a live ISO.
+pub const id_prefix = "# zirconium-esp ";
+pub const SystemId = [32]u8;
+
+pub fn diskId(dev: *blockdev.BlockDevice) ?SystemId {
+    var header: [SECTOR_SIZE]u8 = undefined;
+    if (!blockdev.readSectors(dev, 1, 1, &header) or !std.mem.eql(u8, header[0..8], "EFI PART")) return null;
+    return std.fmt.bytesToHex(header[56..72].*, .lower);
+}
+
+fn configId(bytes: []const u8) ?SystemId {
+    if (bytes.len < id_prefix.len + 33 or !std.mem.startsWith(u8, bytes, id_prefix)) return null;
+    return bytes[id_prefix.len..][0..32].*;
+}
+
+pub fn bootSystemId() ?SystemId {
+    for (@import("../kernel/boot_modules.zig").list()) |mod| {
+        if (std.mem.eql(u8, mod.name, "limine.conf")) return configId(mod.bytes);
+    }
+    return null;
+}
+
+pub fn systemId() ?SystemId {
+    const part = partition.getPartitionFromDev(volume.fat_dev orelse return null) orelse return null;
+    const entry = findInDir(volume.root_cluster, "limine.conf") orelse return null;
+    const first = entryFirst(&entry);
+    if (first < 2 or first >= volume.cluster_count + 2 or entrySize(&entry) < id_prefix.len + 33) return null;
+    var buf: [SECTOR_SIZE]u8 = undefined;
+    if (!readSector(clusterToSector(first), &buf)) return null;
+    const id = configId(&buf) orelse return null;
+    const guid = diskId(part.parent_dev) orelse return null;
+    if (!std.mem.eql(u8, &id, &guid)) return null;
+    return id;
+}
+
+pub fn sync() bool {
+    return fs_mounted and blockdev.flush(volume.fat_dev orelse return false);
+}
+
+fn freeRun(count: usize) !u32 {
+    var buf: [SECTOR_SIZE]u8 = undefined;
+    var run: u32 = 0;
+    var cluster: u32 = 2;
+    while (cluster < volume.cluster_count + 2) : (cluster += 1) {
+        if (cluster == 2 or cluster % 128 == 0) {
+            if (!readSector(volume.fat_start_sector + cluster / 128, &buf)) return error.ReadFatFailed;
+        }
+        if (readU32(&buf, cluster % 128 * 4) == 0) run += 1 else run = 0;
+        if (run == count) return cluster + 1 - run;
+    }
+    return error.NoContiguousSpace;
+}
+
+/// Publish only after the new chain has been flushed and read back. An
+/// ambiguous directory write must never free a potentially live chain.
+pub fn replaceVerified(path: []const u8, bytes: []const u8) !void {
+    if (!fs_mounted or bytes.len == 0 or bytes.len > MAX_U32) return error.InvalidFile;
+    const parent = resolvePath(path) orelse return error.PathNotFound;
+    const old = try lookup(parent.dir_cluster, parent.name);
+    if (old) |entry| {
+        if (entryAttr(&entry.raw) & ATTR_DIRECTORY != 0) return error.IsDirectory;
+        for (file_cache[0..file_count]) |cached| {
+            if (cached.used and std.meta.eql(cached.slot, entry.slot)) return error.FileBusy;
+        }
+    }
+    const size = @as(usize, volume.sectors_per_cluster) * SECTOR_SIZE;
+    const first = try freeRun((bytes.len + size - 1) / size);
+    {
+        // The run was entirely free before this operation. Until a directory
+        // write is attempted we can reclaim it even after a partial write.
+        errdefer freeChain(first);
+        try writeRun(first, bytes);
+        if (!sync()) return error.FlushFailed;
+        try verifyChain(first, bytes);
+    }
+    const entry = old orelse createDirEntry(parent.dir_cluster, parent.name, 0x20, first) orelse return error.CreateEntryFailed;
+    if (!updateFileEntry(&.{ .slot = entry.slot, .first_cluster = first, .file_size = @intCast(bytes.len) }))
+        return error.UpdateEntryFailed;
+    if (!sync()) return error.FlushFailed;
+    try verifyFile(.{ .path = path, .bytes = bytes });
+    if (old) |previous| {
+        freeChain(entryFirst(&previous.raw));
+        if (!sync()) return error.FlushFailed;
+    }
 }

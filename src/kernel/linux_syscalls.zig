@@ -584,7 +584,7 @@ fn sysUname(buf_ptr: u64) isize {
     // programs see Zirconium, not a fake Linux version.
     const fields = [_][]const u8{
         "Zirconium",
-        "zirconium",
+        @import("../system/env.zig").get("HOSTNAME") orelse "zirconium",
         "1.0.0-zirconium",
         "#1 Zirconium Kernel SMP",
         "x86_64",
