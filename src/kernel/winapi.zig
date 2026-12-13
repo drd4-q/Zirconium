@@ -249,7 +249,7 @@ const FUNC_COUNT: u32 = std.enums.values(Func).len;
 const THUNK_SIZE: u64 = 8;
 
 pub fn thunkAddr(f: Func) u64 {
-    return task.WIN_THUNK_BASE + @intFromEnum(f) * THUNK_SIZE;
+    return task.WIN_THUNK_BASE + @backingInt(f) * THUNK_SIZE;
 }
 
 pub fn exitThunkAddr() u64 {
@@ -310,9 +310,9 @@ pub fn resolve(dll: []const u8, name: []const u8, ordinal: u16) ?u64 {
 
 fn lookupName(name: []const u8) ?Func {
     inline for (std.enums.values(Func)) |v| {
-        const value = @intFromEnum(v);
+        const value = @backingInt(v);
         if (value != 0 and std.mem.eql(u8, name, std.enums.tagName(Func, v).?)) {
-            return @enumFromInt(value);
+            return @fromBackingInt(@intCast(value));
         }
     }
     return null;
@@ -320,7 +320,7 @@ fn lookupName(name: []const u8) ?Func {
 
 fn funcName(f: Func) []const u8 {
     inline for (std.enums.values(Func)) |v| {
-        if (@intFromEnum(v) == @intFromEnum(f)) return std.enums.tagName(Func, v).?;
+        if (@backingInt(v) == @backingInt(f)) return std.enums.tagName(Func, v).?;
     }
     return "?";
 }
@@ -633,6 +633,7 @@ var thunk_scratch: [8192]u8 = undefined;
 /// Handler for INT 0x81, exported for the assembly stub in arch/isr.S.
 pub export fn win_thunk_handler(frame: *isr.InterruptFrame) callconv(.c) void {
     dispatch(frame);
+    @import("signals.zig").finish(frame);
 }
 
 /// Handler for INT 0x81. Called from `win_thunk_handler`.
@@ -649,7 +650,7 @@ fn dispatch(frame: *isr.InterruptFrame) void {
         serial.serialWrite("[WIN32] Bad thunk id\n");
         process.exitCurrent(-1);
     }
-    const f: Func = @enumFromInt(id);
+    const f: Func = @fromBackingInt(@intCast(id));
     switch (f) {
         .strlen, .strcpy, .strcat, .strcmp, .strncmp, .strchr, .strrchr, .strstr => dispatchStrings(frame, f),
         .printf, .sprintf, ._snprintf, .snprintf, .__stdio_common_vfprintf, .__stdio_common_vsprintf => dispatchFormat(frame, t, f),
@@ -1004,11 +1005,7 @@ noinline fn dispatchGeneral(frame: *isr.InterruptFrame, t: *task.Task, f: Func) 
         .select => ret64(frame, a1),
 
         // ---- UCRT startup: table walkers and config setters are no-ops ----
-        ._initterm, ._initterm_e, ._configure_narrow_argv, ._configure_wide_argv,
-        ._initialize_narrow_environment, ._initialize_wide_environment,
-        ._set_app_type, .__setusermatherr, ._configthreadlocale,
-        ._lock_file, ._unlock_file, .raise, .setvbuf, .fflush, .fclose,
-        .feof, .ferror, ._tzset, ._cexit => ret64(frame, 0),
+        ._initterm, ._initterm_e, ._configure_narrow_argv, ._configure_wide_argv, ._initialize_narrow_environment, ._initialize_wide_environment, ._set_app_type, .__setusermatherr, ._configthreadlocale, ._lock_file, ._unlock_file, .raise, .setvbuf, .fflush, .fclose, .feof, .ferror, ._tzset, ._cexit => ret64(frame, 0),
         ._crt_atexit, ._set_invalid_parameter_handler, ._set_new_mode => {
             // "previous handler/mode" — none existed.
             ret64(frame, 0);

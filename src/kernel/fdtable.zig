@@ -145,6 +145,7 @@ pub fn read(t: *task.Task, fd: usize, buf: []u8) isize {
         .socket => |c| {
             if (buf.len == 0) return 0;
             @import("scheduler.zig").waitSocket(c);
+            if (!c.rx_ready and @import("scheduler.zig").interrupted()) return -4;
             return @intCast(@import("../net/tcp.zig").receive(c, buf));
         },
         .dir => return -21, // EISDIR
@@ -182,10 +183,12 @@ pub fn readConsole(t: *task.Task, buf: []u8) isize {
     // serial console second (headless automation).
     var count: usize = 0;
     while (count < buf.len) {
+        if (t.signals.ready()) return if (count == 0) -4 else @intCast(count);
         const ch = kb.pollKey() orelse serialPollKey() orelse {
             @import("scheduler.zig").waitInput();
             continue;
         };
+        if (ch == 3 and @import("signals.zig").interruptForeground()) continue;
         if (ch == '\n' or ch == '\r') {
             putConsoleChar(t, '\n');
             buf[count] = '\n';

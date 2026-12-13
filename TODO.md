@@ -112,7 +112,7 @@
 - [x] Blocking native waitpid and Linux wait4 with WNOHANG
 - [x] fork syscall (clone task + address space; private user pages via `cloneUserSpace`)
 - [x] exit with status propagation to parent (SYS_EXIT stores task.exit_code + wakes blocked parent; waitpid returns child PID)
-- [ ] Signals (SIGTERM, SIGKILL, etc.)
+- [x] Linux signal handlers and masks, kill, SIGINT from Ctrl+C, SIGTERM, SIGKILL and SIGCHLD. Test with `tools/test_signals.py`.
 - [ ] Process groups / sessions
 - [x] Schedule fork children through the live interrupt frame and resume their parents
 

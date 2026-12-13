@@ -96,7 +96,11 @@ fn irqHandler(_: *isr_mod.InterruptFrame) void {
     }
 }
 
+// Track Ctrl at enqueue time too. A computing task may never drain the ring.
+var irq_ctrl = false;
 pub fn pushScancode(scancode: u8) void {
+    if (scancode & 0x7f == 0x1d) irq_ctrl = scancode == 0x1d;
+    if (irq_ctrl and scancode == 0x2e and @import("../kernel/signals.zig").interruptForeground()) return;
     const next = (ring_head + 1) % RING_SIZE;
     if (next != ring_tail) {
         scancode_ring[ring_head] = scancode;
@@ -123,6 +127,7 @@ var direct_key_head: usize = 0;
 var direct_key_tail: usize = 0;
 
 pub fn pushKey(ch: u8) void {
+    if (ch == 3 and @import("../kernel/signals.zig").interruptForeground()) return;
     if (ch == 0) return;
     const next = (direct_key_head + 1) % KEY_BUF_SIZE;
     if (next != direct_key_tail) {

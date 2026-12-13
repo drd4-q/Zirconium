@@ -131,12 +131,18 @@ pub const AddressSpace = struct {
 
     /// pipe(2) returns two adjacent 32-bit descriptors, possibly spanning pages.
     pub fn writablePair(self: AddressSpace, address: u64) bool {
+        return self.userRange(address, 8, true);
+    }
+
+    pub fn userRange(self: AddressSpace, address: u64, len: usize, write: bool) bool {
+        if (!@import("uaccess.zig").validRange(address, len)) return false;
         const active = vmm.getCurrentCr3();
         vmm.loadCr3(@import("scheduler.zig").kernel_cr3);
         defer vmm.loadCr3(active);
-        for ([_]u64{ address, address + 7 }) |va| {
+        var va = address;
+        while (va < address + len) : (va = (va & ~@as(u64, 4095)) + 4096) {
             const entry = self.userLeaf(va) orelse return false;
-            if (entry & vmm.PAGE_WRITE == 0) return false;
+            if (write and entry & vmm.PAGE_WRITE == 0) return false;
         }
         return true;
     }

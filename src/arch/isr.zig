@@ -110,7 +110,10 @@ pub var current_frame: ?*InterruptFrame = null;
 export fn isr_handler(frame: *InterruptFrame) callconv(.c) void {
     current_frame = frame;
     const int_num = frame.int_num;
-    if (int_num == 0x82) return @import("../kernel/scheduler.zig").switchBlocked(frame);
+    if (int_num == 0x82) {
+        @import("../kernel/scheduler.zig").switchBlocked(frame);
+        return @import("../kernel/signals.zig").finish(frame);
+    }
 
     if (int_num < 32) {
         // The double fault is the last report the machine can make: it means
@@ -212,7 +215,7 @@ export fn isr_handler(frame: *InterruptFrame) callconv(.c) void {
 
             const proc = @import("../kernel/process.zig");
             proc.exitCurrent(-11);
-            if (@import("../kernel/scheduler.zig").applyExitRedirect(frame)) return;
+            return @import("../kernel/signals.zig").finish(frame);
         }
 
         vga.setColor(.light_red, .black);
@@ -267,5 +270,5 @@ export fn isr_handler(frame: *InterruptFrame) callconv(.c) void {
     // A ring-3 fault killed the task (see above). If it had a parent, the frame
     // now describes the parent and this ISR's `iretq` resumes it instead of
     // returning into the dead task.
-    if (@import("../kernel/scheduler.zig").applyExitRedirect(frame)) return;
+    @import("../kernel/signals.zig").finish(frame);
 }

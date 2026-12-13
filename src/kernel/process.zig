@@ -91,6 +91,7 @@ pub fn setupWithArgs(t: *task.Task, data: []const u8, argline: []const u8, args:
     };
 
     if (old) |previous| {
+        t.signals.onExec();
         for (t.cloexec, 0..) |marked, fd| {
             if (marked) _ = fdtable.close(t, fd);
         }
@@ -393,6 +394,7 @@ pub fn exitCurrent(code: i32) void {
         if (parent_id >= 0) {
             const parent: usize = @intCast(parent_id);
             scheduler.childExited(parent, idx);
+            @import("signals.zig").childExited(&scheduler.tasks[parent], t);
         }
     }
 

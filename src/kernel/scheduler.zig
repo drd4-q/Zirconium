@@ -140,6 +140,8 @@ pub fn fork(frame: *isr.InterruptFrame, stack: u64, borrow: bool) void {
     child.console_tty = parent.console_tty;
     child.fds = parent.fds;
     child.cloexec = parent.cloexec;
+    child.signals = parent.signals;
+    child.signals.pending = 0;
     saveFrameToState(frame, child);
     child.saved_state.rax = 0;
     if (stack != 0) child.saved_state.rsp = stack;
@@ -184,6 +186,16 @@ pub fn childExited(parent: usize, child: usize) void {
     }
 }
 
+pub fn interruptWait(i: usize) void {
+    const reason = waits[i] orelse return;
+    // DMA must complete before the task can abandon its request buffer.
+    if (reason != .disk) wake(i);
+}
+
+pub fn interrupted() bool {
+    return current_task >= 0 and tasks[@intCast(current_task)].signals.ready();
+}
+
 fn block(reason: Wait) void {
     const flags = asm volatile ("pushfq; popq %[f]; cli"
         : [f] "=r" (-> u64),
@@ -193,6 +205,7 @@ fn block(reason: Wait) void {
         asm volatile ("sti" ::: .{ .memory = true });
     };
     const i: usize = @intCast(current_task);
+    if (reason != .disk and interrupted()) return;
     waits[i] = reason;
     while (waits[i] != null) {
         tasks[i].state = .blocked;
@@ -216,7 +229,7 @@ pub fn waitInput() void {
 pub fn waitSocket(c: *@import("../net/tcp.zig").Connection) void {
     const start = timer.tickCount();
     const limit = 3 * @as(u64, @import("config").timer_hz);
-    while (!c.rx_ready and c.state == .established and timer.tickCount() -% start < limit) {
+    while (!interrupted() and !c.rx_ready and c.state == .established and timer.tickCount() -% start < limit) {
         @import("../net/mod.zig").poll();
         if (!c.rx_ready and c.state == .established) block(.socket);
     }
@@ -242,7 +255,7 @@ pub fn waitDisk() void {
 
 /// NoChild means no matching child exists. A null result means WNOHANG
 /// found a live child whose exit status is not yet available.
-pub fn waitChild(id: i32, nohang: bool) error{NoChild}!?*task.Task {
+pub fn waitChild(id: i32, nohang: bool) error{ NoChild, Interrupted }!?*task.Task {
     while (true) {
         var live = false;
         for (tasks[0..task_count], 0..) |*child, i| {
@@ -252,6 +265,7 @@ pub fn waitChild(id: i32, nohang: bool) error{NoChild}!?*task.Task {
         }
         if (!live) return error.NoChild;
         if (nohang) return null;
+        if (interrupted()) return error.Interrupted;
         block(.{ .child = id });
     }
 }
@@ -738,6 +752,10 @@ pub fn scheduleTick(frame: ?*isr.InterruptFrame) void {
     tick_count += 1;
     const idle = current_task >= 0 and tasks[@intCast(current_task)].state == .blocked and waits[@intCast(current_task)] != null;
     if (idle) idle_ticks += 1;
+    if (current_task >= 0 and tasks[@intCast(current_task)].task_type == .user) {
+        // Sample one byte, even when a CPU-bound program never reads stdin.
+        if (port.pollRead()) |ch| @import("../drivers/keyboard.zig").pushKey(ch);
+    }
     wakeTimed();
 
     // The hypervisor's own devices are serviced from the tick: a guest

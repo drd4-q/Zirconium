@@ -71,7 +71,7 @@ pub export fn syscall_handler(frame: *isr_mod.InterruptFrame) callconv(.c) void 
     // If the task called exit(), it is gone and the frame now belongs to its
     // parent. Returning immediately keeps every later write to the frame from
     // landing in the resumed task.
-    if (scheduler.applyExitRedirect(frame)) return;
+    @import("signals.zig").finish(frame);
 }
 
 fn syscall_dispatch(frame: *isr_mod.InterruptFrame) void {

@@ -568,6 +568,27 @@ Run `python3 tools/test_pipes.py` against a production ISO with Zig and
 mtools. The test runs both shells and compares output files on a temporary
 FAT16 disk. The native self-test prints `[PIPE] OK native pipe/pipe2`.
 
+**Signals.** Linux rt_sigaction and rt_sigprocmask use 8-byte signal sets.
+Each task holds its handlers, mask and pending bits. Fork clears pending
+bits in the child. Exec resets caught handlers and keeps ignored dispositions.
+After EOI or syscall dispatch, signals.finish handles exit redirects and
+delivers pending signals only to frames returning to ring 3. rt_sigreturn
+restores registers, FPU and mask from kernel snapshots (four nested handlers).
+The user context is informational. Callers without SA_RESTORER currently
+use a stub on the executable user stack. Revisit this before enabling stack NX.
+
+The shell treats all live user tasks as one foreground job. PS/2 Ctrl+C
+and COM1 byte 3 post SIGINT to that job. The timer samples at most one
+serial byte per tick while a user task runs. USB input still needs deferred
+polling. kill supports a PID, 0 for the job and -1 for the other user tasks.
+SIGKILL bypasses masks. A caught SIGCHLD supplies child PID and status,
+and wait4 reports terminating signals in the low bits. Interruptible waits
+can return EINTR. Disk DMA completes first. Job control, SA_RESTART and
+alternate signal stacks remain unsupported.
+
+Run `python3 tools/test_signals.py` on a production ISO with Zig and mtools.
+It uses a temporary FAT16 image, a QEMU monitor FIFO and serial input.
+
 **Process creation:** Native and Linux fork save the live GPR and FPU state and
 return through the child first. Linux uses slot + 1 for PIDs. Linux clone supports
 SIGCHLD (17) and CLONE_VM | CLONE_VFORK | SIGCHLD (0x4111). Other flags return

@@ -16,6 +16,7 @@ const isr = @import("../arch/isr.zig");
 const msr = @import("../arch/msr.zig");
 const scheduler = @import("scheduler.zig");
 const task = @import("task.zig");
+const signals = @import("signals.zig");
 const pipes = @import("pipe.zig");
 const fdtable = @import("fdtable.zig");
 const pmm = @import("pmm.zig");
@@ -38,6 +39,8 @@ const SYS_mmap: u64 = 9;
 const SYS_mprotect: u64 = 10;
 const SYS_munmap: u64 = 11;
 const SYS_brk: u64 = 12;
+const SYS_kill: u64 = 62;
+const SYS_rt_sigreturn: u64 = 15;
 const SYS_rt_sigaction: u64 = 13;
 const SYS_rt_sigprocmask: u64 = 14;
 const SYS_ioctl: u64 = 16;
@@ -169,7 +172,11 @@ pub fn dispatch(frame: *isr.InterruptFrame, t: *task.Task) void {
         SYS_clock_gettime => ret(frame, sysClockGettime(a2)),
         SYS_arch_prctl => ret(frame, sysArchPrctl(t, a1, a2)),
         SYS_set_tid_address, SYS_set_robust_list, SYS_rseq, SYS_sigaltstack => ret(frame, @intCast(t.id + 1)),
-        SYS_rt_sigaction, SYS_rt_sigprocmask, SYS_prlimit64, SYS_futex => ret(frame, 0),
+        SYS_rt_sigaction => ret(frame, signals.sigaction(t, a1, a2, a3, a4)),
+        SYS_rt_sigprocmask => ret(frame, signals.sigprocmask(t, a1, a2, a3, a4)),
+        SYS_kill => ret(frame, signals.kill(@bitCast(@as(u32, @truncate(a1))), a2)),
+        SYS_rt_sigreturn => signals.sigreturn(t, frame),
+        SYS_prlimit64, SYS_futex => ret(frame, 0),
         SYS_getpid, SYS_gettid, SYS_getpgrp, SYS_getpgid => ret(frame, @intCast(t.id + 1)),
         SYS_setpgid => ret(frame, 0),
         SYS_getuid, SYS_geteuid, SYS_getgid, SYS_getegid => ret(frame, 0),
@@ -568,6 +575,7 @@ fn sysNanosleep(req_ptr: u64) isize {
     const nsecs = uaccess.readU64(req_ptr + 8) orelse return EFAULT;
     if (nsecs >= 1_000_000_000 or secs > 0x7fff_ffff) return EINVAL;
     scheduler.sleepMs(secs * 1000 + (nsecs + 999_999) / 1_000_000);
+    if (scheduler.interrupted()) return -4;
     return 0;
 }
 
@@ -742,12 +750,13 @@ fn sysExecve(frame: *isr.InterruptFrame, t: *task.Task, path_ptr: u64, argv_ptr:
 
 fn wait4(frame: *isr.InterruptFrame, pid: i32, status: u64, options: u64, usage: u64) void {
     if (pid != -1 and pid <= 0) return ret(frame, -10);
-    const result = scheduler.waitChild(if (pid == -1) -1 else pid - 1, options & 1 != 0) catch return ret(frame, -10);
+    const result = scheduler.waitChild(if (pid == -1) -1 else pid - 1, options & 1 != 0) catch |err| return ret(frame, if (err == error.Interrupted) -4 else -10);
     const child = result orelse return ret(frame, 0);
     const id: i32 = @intCast(child.id + 1);
     if (usage != 0) @memset(uaccess.userSlice(usage, 144) orelse return ret(frame, EFAULT), 0);
     const code: u32 = @bitCast(child.exit_code);
-    if (status != 0 and !uaccess.writeU32(status, (code & 255) << 8)) return ret(frame, EFAULT);
+    const result_status: u32 = if (child.term_signal != 0) child.term_signal else (code & 255) << 8;
+    if (status != 0 and !uaccess.writeU32(status, result_status)) return ret(frame, EFAULT);
     child.parent_id = -1;
     return ret(frame, id);
 }

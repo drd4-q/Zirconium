@@ -110,6 +110,8 @@ pub const Task = struct {
     borrowed_space: bool = false, // vfork until exec or exit
     parent_id: i32 = -1,
     exit_code: i32 = 0,
+    term_signal: u8 = 0,
+    signals: @import("signals.zig").State = .{},
     heap_brk: u64 = 0, // current user heap break (0 = not yet initialized)
     heap_mapped: u64 = 0, // top of user heap pages actually mapped
     /// Next free virtual address in the anonymous mapping arena.

@@ -33,6 +33,7 @@ pub const Pipe = struct {
         while (self.count == 0) {
             if (!self.writable) return 0;
             if (self.read_nonblock) return -11;
+            if (scheduler.interrupted()) return -4;
             scheduler.waitPipe(self);
         }
         const n = @min(out.len, self.count);
@@ -53,6 +54,7 @@ pub const Pipe = struct {
             // Writes up to PIPE_BUF must fit in full before making progress.
             if (space == 0 or (input.len <= self.data.len and space < input.len)) {
                 if (self.write_nonblock) return if (done == 0) -11 else @intCast(done);
+                if (scheduler.interrupted()) return if (done == 0) -4 else @intCast(done);
                 scheduler.waitPipe(self);
                 continue;
             }
