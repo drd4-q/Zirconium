@@ -1,6 +1,8 @@
 const std = @import("std");
 const acpi = @import("acpi.zig");
 const port = @import("port.zig");
+const pci = @import("../drivers/pci.zig");
+const serial = @import("root").serial;
 const tsc = @import("tsc.zig");
 
 pub fn reboot() noreturn {
@@ -37,10 +39,36 @@ pub fn poweroff() void {
         : [out] "={ecx}" (-> u32),
         : [leaf] "{eax}" (@as(u32, 1)),
         : .{ .rax = true, .rbx = true, .rdx = true });
-    if (features & (1 << 31) != 0) {
-        port.outw(0x604, 0x2000);
-        tsc.delayUs(100_000);
+    if (features & (1 << 31) == 0) return;
+    const pm_control = qemuPmControl() orelse return;
+    serial.serialWrite("[POWER] QEMU PM1_CNT=0x");
+    serial.serialWriteHex(pm_control);
+    serial.serialWrite("\n");
+    setSleep(pm_control, 0, true); // QEMU implements S5 as sleep type zero.
+    tsc.delayUs(100_000);
+}
+
+fn qemuPmControl() ?u16 {
+    // Verify fw_cfg's signature before using chipset-specific QEMU behavior.
+    port.outw(0x510, 0);
+    for ("QEMU") |byte| {
+        if (port.inb(0x511) != byte) return null;
     }
+
+    // Firmware programs PMBASE and enables its I/O decode. PIIX4 and
+    // ICH9 use the same PM1_CNT offset but different decode controls.
+    const layout = if (pci.findDevice(0x8086, 0x7113)) |piix4|
+        .{ piix4, @as(u8, 0x80), @as(u32, 0x01), @as(u32, 0xffc0) }
+    else if (pci.findDevice(0x8086, 0x2918)) |ich9|
+        .{ ich9, @as(u8, 0x44), @as(u32, 0x80), @as(u32, 0xff80) }
+    else
+        return null;
+
+    const dev, const decode_reg, const decode_bit, const base_mask = layout;
+    if (pci.readConfig(dev.bus, dev.dev, dev.func, decode_reg) & decode_bit == 0) return null;
+    const base = pci.readConfig(dev.bus, dev.dev, dev.func, 0x40);
+    if (base == 0xffffffff or base & base_mask == 0) return null;
+    return @intCast((base & base_mask) + 4);
 }
 
 fn sleepS5(fadt: []const u8) bool {

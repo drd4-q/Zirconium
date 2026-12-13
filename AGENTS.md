@@ -124,6 +124,7 @@ multi-controller USB, and — when `disk.img` exists — one with
 | `tools/test_hid_report.zig` | Host-side test of the HID report descriptor parser, using QEMU's keyboard/tablet descriptors and a numbered receiver descriptor. |
 | `tools/test_fat32_format.py` | Formats a whole disk and an MBR partition in QEMU, checks directory/LFN operations, then verifies each volume with `fsck.fat -n` and `mcopy`. Run against a production ISO. |
 | `tools/test_fat32_log.py` | Boots a FAT32 image and checks mount, `KERNEL.LOG`, nested dirs, multi-cluster append/copy. |
+| `tools/test_poweroff.py` | Checks that guest `poweroff` exits QEMU on `pc` and `q35` with BIOS and optional OVMF. Use a production ISO. |
 | `tools/test_boot_modules.py` | Compares module sizes and SHA-256 from guest serial with host files. Accepts production ISOs built from the same kernel and optional OVMF firmware. |
 | `tools/test_gpt.py` | Replaces a partition table in QEMU, checks live rediscovery and verifies the image with `sgdisk -v`. Run against a production ISO. |
 | `tools/test_disk_safety.py` | Boots `kernel.iso` with temporary disks, checks `lsblk`, confirmation and mount refusal, compares SHA-256 hashes, and injects write/cache-flush errors. The optional `--case timeout` requires QEMU blkdebug with `delay-ns` support. |
@@ -438,6 +439,12 @@ mode lives in ICR bits 10:8 — `(6 << 8) | (0x8000 >> 12)`, **not** the `0x6000
 (entry). Each AP gets a 16 KB stack and idle-loops in `ap_entry`. A wrong cell layout or
 ICR encoding makes APs silently never come online — the only signal is the missing
 `[SMP] AP CPU 1 online`. Shell: `smp`, `cpuinfo`.
+
+**Poweroff:** The kernel tries ACPI FADT/DSDT first. If that path does not power
+off a QEMU guest, it verifies the `fw_cfg` signature and reads the enabled PIIX4
+or ICH9 power-management I/O base from PCI before writing PM1_CNT. OVMF can
+assign a different base from SeaBIOS. The legacy Multiboot 1 path can still
+miss the UEFI RSDP, so the QEMU fallback does not enable ACPI-based SMP there.
 
 ## Foreign binaries (binfmt personalities)
 
