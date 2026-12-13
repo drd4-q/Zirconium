@@ -79,6 +79,8 @@ pub const FileDesc = union(enum) {
     serial,
     /// A file opened through the VFS.
     file: *vfs.FileHandle,
+    snapshot: []const u8, // shell builtin output for the stream helper
+    pipe: @import("pipe.zig").Endpoint,
     /// A TCP connection created by socket().
     socket: *@import("../net/tcp.zig").Connection,
     /// An open directory, remembered by path so Linux getdents64 can list it
@@ -131,6 +133,7 @@ pub const Task = struct {
     cmdline_w: u64 = 0,
     /// Route console output to a terminal pane when launched from the GUI.
     console_tty: ?u8 = null,
+    cloexec: [MAX_FDS]bool = @splat(false),
     fds: [MAX_FDS]?FileDesc = @splat(null),
     /// Legacy socket table kept for the native ABI's socket/connect/send/recv.
     sockets: [8]?*@import("../net/tcp.zig").Connection = @splat(null),

@@ -139,6 +139,7 @@ pub fn fork(frame: *isr.InterruptFrame, stack: u64, borrow: bool) void {
     child.gs_base = parent.gs_base;
     child.console_tty = parent.console_tty;
     child.fds = parent.fds;
+    child.cloexec = parent.cloexec;
     saveFrameToState(frame, child);
     child.saved_state.rax = 0;
     if (stack != 0) child.saved_state.rsp = stack;
@@ -157,6 +158,7 @@ const Wait = union(enum) {
     input,
     socket,
     disk,
+    pipe: *const anyopaque,
     child: i32, // task slot or -1 for any child
 };
 
@@ -223,6 +225,17 @@ pub fn waitSocket(c: *@import("../net/tcp.zig").Connection) void {
 // Only a read from an open descriptor can suspend in the legacy single-chain
 // virtio driver. Boot, exec (kernel CR3), log sinks and IRQs stay synchronous.
 pub var disk_reader: i32 = -1;
+pub fn waitPipe(stream: *const anyopaque) void {
+    block(.{ .pipe = stream });
+}
+
+pub fn wakePipe(stream: *const anyopaque) void {
+    for (waits[0..task_count], 0..) |slot, i| {
+        const reason = slot orelse continue;
+        if (reason == .pipe and reason.pipe == stream) wake(i);
+    }
+}
+
 pub fn waitDisk() void {
     block(.disk);
 }
@@ -261,7 +274,7 @@ fn wakeTimed() void {
             .sleep => |deadline| if (@as(i64, @bitCast(now -% deadline)) >= 0) {
                 wake(i);
             },
-            .child => {},
+            .child, .pipe => {},
             // Poll-driven transports retry in syscall context once per tick.
             .input, .socket, .disk => wake(i),
         }
@@ -283,6 +296,7 @@ fn registerUser(t: *task.Task, entry_vaddr: u64, label: []const u8) ?u32 {
     }
 
     port.serialWrite("[SCHED] ");
+    @import("fdtable.zig").initStdio(t);
     port.serialWrite(label);
     port.serialWrite(" task ");
     port.serialWriteDec(t.id);

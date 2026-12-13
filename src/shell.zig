@@ -330,6 +330,157 @@ fn printBanner() void {
     }
 }
 
+const Stage = struct {
+    command: []const u8 = "",
+    input: ?[]const u8 = null,
+    output: ?[]const u8 = null,
+    append: bool = false,
+};
+
+fn nextOperator(line: []const u8) usize {
+    var quote: u8 = 0;
+    for (line, 0..) |ch, i| {
+        if (quote != 0) {
+            if (ch == quote) quote = 0;
+        } else switch (ch) {
+            '"', 39 => quote = ch,
+            '|', '<', '>' => return i,
+            else => {},
+        }
+    }
+    return line.len;
+}
+
+fn unquote(value: []const u8) []const u8 {
+    if (value.len >= 2 and (value[0] == '"' or value[0] == 39) and value[value.len - 1] == value[0])
+        return value[1 .. value.len - 1];
+    return value;
+}
+
+fn parseStages(line: []const u8, stages: []Stage) !usize {
+    var rest = line;
+    var count: usize = 0;
+    while (true) {
+        if (count == stages.len) return error.TooManyStages;
+        const stage = &stages[count];
+        count += 1;
+        const end = nextOperator(rest);
+        stage.command = std.mem.trim(u8, rest[0..end], " \t");
+        if (stage.command.len == 0) return error.MissingCommand;
+        rest = rest[end..];
+        while (rest.len != 0 and rest[0] != '|') {
+            const input = rest[0] == '<';
+            const append = std.mem.startsWith(u8, rest, ">>");
+            rest = rest[if (append) @as(usize, 2) else 1..];
+            const stop = nextOperator(rest);
+            const path = unquote(std.mem.trim(u8, rest[0..stop], " \t"));
+            if (path.len == 0) return error.MissingPath;
+            if (input) {
+                if (stage.input != null or count > 1) return error.ConflictingInput;
+                stage.input = path;
+            } else {
+                if (stage.output != null) return error.ConflictingOutput;
+                stage.output = path;
+                stage.append = append;
+            }
+            rest = rest[stop..];
+        }
+        if (rest.len == 0) return count;
+        if (stage.output != null) return error.ConflictingOutput;
+        rest = rest[1..];
+    }
+}
+
+// Output-only builtins run synchronously on the shell stack. The stream task
+// feeds their snapshot to a potentially blocking pipe after capture ends.
+var builtin_bytes: [65536]u8 = undefined;
+var builtin_len: usize = 0;
+var builtin_overflow = false;
+
+fn captureBuiltin(bytes: []const u8) void {
+    if (bytes.len > builtin_bytes.len - builtin_len) {
+        builtin_overflow = true;
+        return;
+    }
+    @memcpy(builtin_bytes[builtin_len..][0..bytes.len], bytes);
+    builtin_len += bytes.len;
+}
+
+fn spawnStage(stage: *Stage, first: bool) !u32 {
+    const sched = root.scheduler;
+    const line = if (std.mem.startsWith(u8, stage.command, "exec ")) std.mem.trimStart(u8, stage.command[5..], " ") else stage.command;
+    const end = std.mem.indexOfScalar(u8, line, ' ') orelse line.len;
+    const name = line[0..end];
+    const args = std.mem.trimStart(u8, line[end..], " ");
+    var snapshot = false;
+    if (eql(name, "cat")) {
+        if (args.len > 0) {
+            if (stage.input != null or !first) return error.ConflictingInput;
+            stage.input = unquote(args);
+        }
+    } else {
+        for ([_][]const u8{ "echo", "ls", "ps", "mem", "help", "env", "info", "uptime", "sysinfo", "calc", "fib", "hexdump", "lsblk" }) |builtin| {
+            if (!eql(name, builtin)) continue;
+            if (!first or stage.input != null) return error.UnusedInput;
+            builtin_len = 0;
+            builtin_overflow = false;
+            vga.gfx_mod.capture = captureBuiltin;
+            defer vga.gfx_mod.capture = null;
+            for (command_table) |entry| {
+                if (!eql(entry.name, name) or !commandEnabled(entry)) continue;
+                entry.run(if (eql(name, "echo")) unquote(args) else args);
+                snapshot = true;
+                break;
+            }
+            if (builtin_overflow) return error.BuiltinOutputTooLarge;
+            break;
+        }
+        if (!snapshot) {
+            const path = resolveExecutablePath(name) orelse return error.CommandNotFound;
+            return sched.spawnProgram(path, line);
+        }
+    }
+    const id = try sched.spawnProgramImage(&@import("stream_bin").data, "stream");
+    sched.tasks[id].personality = .native;
+    if (snapshot) sched.tasks[id].fds[0] = .{ .snapshot = builtin_bytes[0..builtin_len] };
+    return id;
+}
+
+fn runPipeline(line: []const u8) !void {
+    const sched = root.scheduler;
+    var stages: [8]Stage = @splat(.{});
+    const count = try parseStages(line, &stages);
+    var ids: [8]u32 = undefined;
+    var created: usize = 0;
+    errdefer for (ids[0..created]) |id| {
+        const t = &sched.tasks[id];
+        @import("kernel/fdtable.zig").closeAll(t);
+        if (t.address_space) |space| space.destroy();
+        t.address_space = null;
+        t.state = .finished;
+    };
+    for (stages[0..count], 0..) |*stage, i| {
+        const id = try spawnStage(stage, i == 0);
+        ids[i] = id;
+        created += 1;
+        const t = &sched.tasks[id];
+        if (vga.gfx_mod.terminal) |terminal| t.console_tty = terminal.id;
+        if (i > 0) {
+            const pipe = @import("kernel/pipe.zig").create(false) orelse return error.NoPipes;
+            sched.tasks[ids[i - 1]].fds[1] = .{ .pipe = .{ .stream = pipe, .writer = true } };
+            t.fds[0] = .{ .pipe = .{ .stream = pipe, .writer = false } };
+        }
+        if (stage.input) |path| {
+            t.fds[0] = .{ .file = vfs.open(path, .{ .read = true }) orelse return error.OpenInput };
+        }
+        if (stage.output) |path| {
+            t.fds[1] = .{ .file = vfs.open(path, .{ .read = false, .write = true, .create = true, .truncate = !stage.append, .append = stage.append }) orelse return error.OpenOutput };
+        }
+    }
+    // runTask returns when the last runnable or parked stage has exited.
+    sched.runTask(ids[0]);
+}
+
 pub fn execute(cmd: []const u8) void {
     if (cmd.len == 0) return;
 
@@ -337,6 +488,15 @@ pub fn execute(cmd: []const u8) void {
     // arguments and foreign program paths/args see environment values.
     const line = std.mem.trim(u8, expandVars(cmd), " \t");
     if (line.len == 0) return;
+
+    if (nextOperator(line) < line.len) {
+        runPipeline(line) catch |err| {
+            vga.write("Pipeline failed: ");
+            vga.write(@errorName(err));
+            vga.putChar('\n');
+        };
+        return;
+    }
 
     var cmd_end: usize = line.len;
     var args_start: usize = line.len;

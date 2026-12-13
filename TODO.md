@@ -81,7 +81,7 @@
 - [x] Flush write caches through AHCI, transitional virtio-blk and USB mass storage. Test image selection and injected I/O errors in QEMU.
 - [x] `cp` file copy and `hexdump` viewer; `df` disk usage via FAT free-cluster scan
 - [ ] FAT16 long file names (LFN)
-- [ ] File append mode + O_APPEND semantics
+- [x] O_APPEND at each write in ramfs, FAT16 and FAT32
 
 ### Networking
 - [x] DNS resolver (UDP to 10.0.2.3)
@@ -120,7 +120,7 @@
 - [x] binfmt dispatch: ELF64 static/static-PIE → `.linux`, PE32+ console → `.windows`
 - [x] Linux entry via `syscall`/SYSRET MSRs; separate native vs Linux syscall tables
 - [x] Win32 import thunks (`int 0x81`), heap/VirtualAlloc arena, TLS slots, fake TEB via GS_BASE
-- [x] Linux ABI: getdents64 (dir FileDesc with path+cursor), chdir/getcwd on real VFS CWD, sysinfo, fcntl F_DUPFD, honest ENOSYS for pipe
+- [x] Linux ABI: getdents64 (dir FileDesc with path+cursor), chdir/getcwd on real VFS CWD, sysinfo, fcntl F_DUPFD, pipe/pipe2 with O_NONBLOCK and O_CLOEXEC
 - [x] Win32 environment fully wired (GetEnvironmentVariableA / GetEnvironmentStringsW → system/env.zig)
 - [x] UCRT subset for real PE binaries: startup no-ops (_initterm/_configure_*_argv/_set_app_type...), __p__* globals via per-task crt_block, __acrt_iob_func + stdio on pseudo-FILE*, printf engine with MSVC va_list (__stdio_common_vfprintf/vsprintf), string/memory/wcs basics, _open/_read/_write/_close on VFS fds, WinSock 2 (WSAStartup/socket/connect/send/recv/htons/inet_addr...)
 - [x] Real-app matrix (`tools/fetch_apps.py` → samples/apps → disk.img): busybox ✓, uutils coreutils ✓ (`ls --version`, 14 MB Rust ELF), jq.exe loads+starts (crashes late-CRT — needs more UCRT), curl.exe/rg.exe hit remaining unimplemented imports, fastfetch = glibc-dynamic honestly rejected
@@ -216,9 +216,8 @@
       INT 0x80 and timer preemption for both ring-3 tasks.
 - [x] Keep Win32 thunk dispatch within the 16 KiB task kernel stack. Reuse large buffers
       outside the stack and isolate formatting and string handling from the general dispatcher.
-- [ ] The native syscall ABI validates no user pointers or lengths: `SYS_WRITE`/`SYS_SEND`
-      hand raw ring-3 pointers and 64-bit counts to the VGA and TCP code. Route them
-      through `uaccess` and cap the length.
+- [ ] Validate native SYS_SEND and SYS_RECV user buffers. SYS_READ and SYS_WRITE
+      now use uaccess range checks. Also check page permissions for user buffers.
 - [ ] `readUserStr` dereferences an unvalidated user pointer and its `?` return can never
       be null, making the caller's EFAULT branch unreachable.
 - [x] Failed exec releases the new image and stack and restores the previous task state.
@@ -243,8 +242,8 @@
       maps them instead, so every caller's guard is dead code.
 - [ ] `hid.zig` and `hid_input.zig` keep two near-identical HID usage tables that have
       already diverged, and `dma.zig`'s pools are unused `undefined` instances.
-- [ ] Pipes (cmd1 | cmd2)
-- [ ] I/O redirection (cmd > file, cmd < file)
+- [x] Native and Linux pipes with blocking waits, EOF and EPIPE. Test with `tools/test_pipes.py`.
+- [x] Shell pipelines and redirection (`|`, `>`, `>>`, `<`) for stream commands
 - [ ] Serial console input so tests can drive the shell headless
 
 ### Build / tooling

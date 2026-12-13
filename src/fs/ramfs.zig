@@ -147,7 +147,7 @@ fn ramfsOpen(fs: *vfs.FileSystem, path: []const u8, flags: vfs.OpenFlags) ?*vfs.
 
     // Try to find existing node
     if (parsePath(path)) |idx| {
-        if (flags.create and flags.truncate) {
+        if (flags.write and flags.truncate) {
             // Truncate file
             if (nodes[idx].file_type == .file) {
                 if (nodes[idx].data) |d| {
@@ -236,6 +236,7 @@ fn ramfsWrite(fs: *vfs.FileSystem, handle: *vfs.FileHandle, buf: []const u8) usi
     const node = &nodes[handle.inode];
     if (node.file_type != .file) return 0;
 
+    if (handle.flags.append) handle.offset = node.size;
     const new_size = handle.offset + buf.len;
     if (new_size > MAX_FILE_SIZE) return 0;
 

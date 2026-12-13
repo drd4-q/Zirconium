@@ -7,7 +7,6 @@ const isr_mod = @import("../arch/isr.zig");
 const scheduler = @import("scheduler.zig");
 const task = @import("task.zig");
 const fdtable = @import("fdtable.zig");
-const pmm = @import("pmm.zig");
 const vmm = @import("vmm.zig");
 const timer = @import("../drivers/timer.zig");
 const tcp = @import("../net/tcp.zig");
@@ -20,6 +19,9 @@ pub const SyscallNumber = enum(u64) {
     SYS_SLEEP = 10,
     SYS_TIME = 11,
     SYS_BRK = 12,
+    SYS_PIPE = 22,
+    SYS_DUP2 = 33,
+    SYS_PIPE2 = 293,
     SYS_FORK = 57,
     SYS_EXEC = 59,
     SYS_EXIT = 60,
@@ -109,45 +111,18 @@ fn nativeDispatch(frame: *isr_mod.InterruptFrame) void {
     const num: SyscallNumber = @fromBackingInt(@intCast(frame.rax));
 
     switch (num) {
-        .SYS_WRITE => {
-            // rdi = fd, rsi = buf_ptr, rdx = len
-            const fd = frame.rdi;
-            const buf_ptr = frame.rsi;
-            const len = frame.rdx;
-
-            if (fd == 1 or fd == 2) { // stdout/stderr -> VGA
-                const buf: [*]const u8 = @ptrFromInt(buf_ptr);
-                var i: usize = 0;
-                while (i < len) : (i += 1) {
-                    vga.putChar(buf[i]);
-                }
-                frame.rax = len;
-            } else if (fd == 3) { // serial
-                const buf: [*]const u8 = @ptrFromInt(buf_ptr);
-                const slice = buf[0..len];
-                serial.serialWrite(slice);
-                frame.rax = len;
-            } else {
-                frame.rax = @bitCast(@as(isize, -9)); // EBADF
-            }
-        },
-        .SYS_READ => {
-            // rdi = fd, rsi = buf_ptr, rdx = max_len
-            const fd = frame.rdi;
-            const buf_ptr = frame.rsi;
-            const max_len = frame.rdx;
-
-            if (fd == 0) { // stdin -> keyboard
-                const buf: [*]u8 = @ptrFromInt(buf_ptr);
-                if (max_len == 0) {
-                    frame.rax = 0;
-                    return;
-                }
-                const t = &scheduler.tasks[@intCast(scheduler.current_task)];
-                frame.rax = @bitCast(fdtable.readConsole(t, buf[0..max_len]));
-            } else {
-                frame.rax = @bitCast(@as(isize, -9)); // EBADF
-            }
+        .SYS_WRITE, .SYS_READ, .SYS_CLOSE, .SYS_PIPE, .SYS_PIPE2, .SYS_DUP2 => {
+            const t = &scheduler.tasks[@intCast(scheduler.current_task)];
+            const access = @import("uaccess.zig");
+            const result: isize = switch (num) {
+                .SYS_WRITE => if (access.userSliceConst(frame.rsi, frame.rdx)) |buf| fdtable.write(t, frame.rdi, buf) else -14,
+                .SYS_READ => if (access.userSlice(frame.rsi, frame.rdx)) |buf| fdtable.read(t, frame.rdi, buf) else -14,
+                .SYS_CLOSE => if (fdtable.close(t, frame.rdi)) 0 else -9,
+                .SYS_PIPE, .SYS_PIPE2 => fdtable.makePipe(t, frame.rdi, if (num == .SYS_PIPE2) frame.rsi else 0),
+                .SYS_DUP2 => fdtable.dup2(t, frame.rdi, frame.rsi),
+                else => unreachable,
+            };
+            frame.rax = @bitCast(result);
         },
         .SYS_SLEEP => {
             // rdi is attacker-controlled and 64-bit wide: @intCast straight to
@@ -197,17 +172,13 @@ fn nativeDispatch(frame: *isr_mod.InterruptFrame) void {
             }
 
             const aligned_end = (new_brk + 0xFFF) & ~@as(u64, 0xFFF);
-            var addr = t.heap_mapped;
-            while (addr < aligned_end) : (addr += 0x1000) {
-                const phys = pmm.allocPage() orelse {
-                    t.heap_brk = old_brk;
+            if (aligned_end > t.heap_mapped) {
+                if (!as.allocUserRange(t.heap_mapped, aligned_end - t.heap_mapped, vmm.PAGE_WRITE)) {
                     frame.rax = 0;
                     return;
-                };
-                as.mapUserRange(addr, phys, 0x1000, vmm.PAGE_WRITE);
+                }
+                t.heap_mapped = aligned_end;
             }
-
-            t.heap_mapped = aligned_end;
             t.heap_brk = new_brk;
             frame.rax = new_brk;
         },

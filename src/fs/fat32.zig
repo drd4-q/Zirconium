@@ -626,7 +626,7 @@ fn fat32Open(fs: *vfs.FileSystem, path: []const u8, flags: vfs.OpenFlags) ?*vfs.
         file_cache[cache_idx].ref_count += 1;
     }
 
-    if (flags.create and flags.truncate and !file_cache[cache_idx].is_dir) {
+    if (flags.write and flags.truncate and !file_cache[cache_idx].is_dir) {
         freeChain(file_cache[cache_idx].first_cluster);
         file_cache[cache_idx].first_cluster = 0;
         file_cache[cache_idx].file_size = 0;
@@ -700,8 +700,9 @@ fn fat32Read(fs: *vfs.FileSystem, handle: *vfs.FileHandle, buf: []u8) usize {
 fn fat32Write(fs: *vfs.FileSystem, handle: *vfs.FileHandle, buf: []const u8) usize {
     _ = fs;
     if (!handle.flags.write or handle.inode >= file_count or buf.len == 0) return 0;
-    if (handle.offset > MAX_U32 or handle.offset + buf.len > MAX_U32) return 0;
     const fi = &file_cache[handle.inode];
+    if (handle.flags.append) handle.offset = fi.file_size;
+    if (handle.offset > MAX_U32 or handle.offset + buf.len > MAX_U32) return 0;
     if (fi.is_dir) return 0;
     var new_file = false;
     if (fi.first_cluster == 0) {

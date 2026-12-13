@@ -172,9 +172,9 @@ zig run --dep hidreport -Mroot=tools/test_hid_report.zig -Mhidreport=src/drivers
 - `create_usb.sh [device]` writes the kernel to a USB stick for bare-metal boot (Limine;
   Secure Boot off; Ventoy also works).
 
-## Codegen — five embedded blobs
+## Codegen — six embedded blobs
 
-`build.zig` runs the host tool `tools/bin2zig.zig` five times, turning binaries into Zig
+`build.zig` runs the host tool `tools/bin2zig.zig` six times, turning binaries into Zig
 byte arrays injected as anonymous modules:
 
 - `user_test_bin` ← `src/user/test.zig` built as a freestanding ELF (`image_base = 0x3000000`,
@@ -185,6 +185,8 @@ byte arrays injected as anonymous modules:
 - `user_test2_bin` ← `src/user/test2.zig`, a pure user-mode spinner registered **first** on
   purpose: it never blocks, so only a tick can switch away from it. Interleaved
   `[USER2]`/`[USER]` output in the log is the proof that preemption works.
+- `stream_bin` ← `src/user/stream.zig`, the shell's native ring-3 stream copier.
+  Its read and write syscalls can block while other pipeline stages run.
 - `ap_tramp_bin` ← `src/arch/trampoline.S` (Zig assembler, flat link at 0x8000 via
   `trampoline.ld`, `objcopy` to `.bin`).
 - `kvm_test_bin` ← `src/user/kvm_test.zig`, the ring-3 guest driver for the ZVP device.
@@ -540,9 +542,31 @@ Linux).
 **Linux ABI coverage:** `getdents64` works because directories open into a `.dir` FileDesc
 (`task.DirDesc` remembers path + cursor; `vfs.readdir` enumerates by path). `chdir`/`getcwd`
 hit the real VFS CWD. `sysinfo` fills totals from PMM/scheduler. `fcntl(F_DUPFD)` really
-duplicates. `pipe`/`pipe2` return ENOSYS honestly. Fake-but-harmless: `poll`/`select` always
+duplicates. `pipe` and `pipe2` use the shared descriptor table. `poll`/`select` always
 return "ready", `mprotect` returns 0 (all pages already RW), `munmap` returns 0 (memory
 reclaimed on exit).
+
+**Pipes and redirection.** The BSP has 32 anonymous 4096-byte rings in
+`src/kernel/pipe.zig`. Writes of up to 4096 bytes wait for sufficient space.
+Reads, writes and the final close of either endpoint wake the corresponding
+waiters. The descriptor table checks aliases across tasks before closing
+an endpoint. The last writer leaves queued bytes readable, then readers
+see EOF. A write without readers returns EPIPE. There is no SIGPIPE yet.
+O_NONBLOCK belongs to an endpoint. FD_CLOEXEC belongs to each descriptor
+and is applied only when exec succeeds. Appending to ramfs or FAT uses
+the current file size on each write, including after lseek.
+
+The supervisor shell connects up to eight stages before starting the first
+one. Try `cat < file | grep x | cat > out` with grep installed, or
+`echo more >> out`. Quoted operators stay in program arguments. Use input
+redirection on the first stage and output redirection on the last, after
+the command arguments. Cat and external programs stream data. Output-only
+builtins such as echo, ls and ps can supply the first stage through a
+64 KiB snapshot. Interactive builtins are outside this pipeline path.
+
+Run `python3 tools/test_pipes.py` against a production ISO with Zig and
+mtools. The test runs both shells and compares output files on a temporary
+FAT16 disk. The native self-test prints `[PIPE] OK native pipe/pipe2`.
 
 **Process creation:** Native and Linux fork save the live GPR and FPU state and
 return through the child first. Linux uses slot + 1 for PIDs. Linux clone supports
@@ -585,9 +609,9 @@ and results through the FPU image below the thunk frame. Real-app status (TODO):
   instruction (LSTAR → `syscall_entry_64`, used by the `.linux` personality). Args:
   `rax`=number, `rdi/rsi/rdx`. Native numbers live in `src/kernel/syscall.zig`. Implemented:
   write=1 (fd 1–2 → VGA, 3 → serial), read=2 (fd 0 → keyboard), sleep=10, time=11, brk=12,
-  fork=57, exec=59 (ELF **or** PE from a VFS path),
-  exit=60, waitpid=61, socket/connect/send/recv=70–73. `SYS_OPEN=3`/`SYS_CLOSE=4` exist in
-  the enum but return ENOSYS (-38); unknown numbers are rejected via `isKnownNative`
+  close=4, pipe=22, dup2=33, pipe2=293, fork=57, exec=59 (ELF **or** PE from a VFS path),
+  exit=60, waitpid=61, socket/connect/send/recv=70–73. `SYS_OPEN=3` returns ENOSYS.
+  Unknown numbers are rejected via `isKnownNative`
   (ENOSYS + serial log) instead of tripping `@enumFromInt` UB.
 - **IA32_FMASK** masks `TF|IF|DF|NT|AC` on `syscall` entry (`arch/syscall64.zig`) so
   interrupts are off before the stack switch to kernel RSP.

@@ -156,7 +156,11 @@ pub fn serialConsole() bool {
 const tty = @import("../tty.zig");
 pub var terminal: ?*tty.TTY = null;
 
+/// Installed only during synchronous output-only shell builtins.
+pub var capture: ?*const fn ([]const u8) void = null;
+
 pub fn write(str: []const u8) void {
+    if (capture) |sink| return sink(str);
     if (terminal) |term| {
         term.write(str);
         if (serialConsole()) root.serial.serialWrite(str);
@@ -169,6 +173,7 @@ pub fn putChar(ch: u8) void {
 
 /// Use a printable serial equivalent for a graphical console glyph.
 pub fn putCharMirrored(ch: u8, serial_ch: u8) void {
+    if (capture) |sink| return sink(&.{serial_ch});
     if (terminal) |term| {
         term.putChar(ch);
         if (serialConsole()) root.serial.serialWrite(&.{serial_ch});

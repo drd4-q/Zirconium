@@ -5,6 +5,7 @@ const task = @import("task.zig");
 const vfs = @import("../fs/vfs.zig");
 const vga = @import("../system/vga.zig");
 const serial = @import("../system/serial.zig");
+const pipes = @import("pipe.zig");
 const kb = @import("../drivers/keyboard.zig");
 
 pub const STDIN: usize = 0;
@@ -49,18 +50,21 @@ pub fn get(t: *task.Task, fd: usize) ?task.FileDesc {
 pub fn close(t: *task.Task, fd: usize) bool {
     const desc = get(t, fd) orelse return false;
     t.fds[fd] = null;
+    t.cloexec[fd] = false;
     // Fork shares the underlying open description until its final close.
     const scheduler = @import("scheduler.zig");
-    if (desc == .file or desc == .socket) {
+    if (desc == .file or desc == .socket or desc == .pipe) {
         for (scheduler.tasks[0..scheduler.task_count]) |*owner| {
             for (owner.fds) |slot| {
                 const other = slot orelse continue;
                 if (desc == .file and other == .file and desc.file == other.file) return true;
+                if (desc == .pipe and other == .pipe and desc.pipe.stream == other.pipe.stream and desc.pipe.writer == other.pipe.writer) return true;
                 if (desc == .socket and other == .socket and desc.socket == other.socket) return true;
             }
         }
     }
     switch (desc) {
+        .pipe => |end| end.close(),
         .file => |h| vfs.close(h),
         .socket => |c| @import("../net/tcp.zig").disconnect(c),
         // Directory descriptors own no kernel resources besides the inline
@@ -90,11 +94,13 @@ fn putConsoleChar(t: *const task.Task, ch: u8) void {
 pub fn write(t: *task.Task, fd: usize, buf: []const u8) isize {
     const desc = get(t, fd) orelse return -9; // EBADF
     switch (desc) {
+        .snapshot => return -9,
+        .pipe => |end| return if (end.writer) end.stream.write(buf) else -9,
         .console => {
             for (buf) |ch| putConsoleChar(t, ch);
             // Mirror program output to the serial log: it is the only way to see
             // it in the headless test harness.
-            serial.serialWrite(buf);
+            if (t.personality != .native) serial.serialWrite(buf);
             return @intCast(buf.len);
         },
         .serial => {
@@ -120,6 +126,13 @@ pub fn write(t: *task.Task, fd: usize, buf: []const u8) isize {
 pub fn read(t: *task.Task, fd: usize, buf: []u8) isize {
     const desc = get(t, fd) orelse return -9; // EBADF
     switch (desc) {
+        .snapshot => |bytes| {
+            const n = @min(bytes.len, buf.len);
+            @memcpy(buf[0..n], bytes[0..n]);
+            t.fds[fd] = .{ .snapshot = bytes[n..] };
+            return @intCast(n);
+        },
+        .pipe => |end| return if (!end.writer) end.stream.read(buf) else -9,
         .console => return readConsole(t, buf),
         .serial => return 0,
         .file => |h| {
@@ -194,4 +207,37 @@ pub fn readConsole(t: *task.Task, buf: []u8) isize {
         putConsoleChar(t, ch);
     }
     return @intCast(count);
+}
+
+pub fn makePipe(t: *task.Task, address: u64, flags: u64) isize {
+    const access = @import("uaccess.zig");
+    if (flags & ~@as(u64, pipes.cloexec | pipes.nonblock) != 0) return -22;
+    const as = t.address_space orelse return -14;
+    if (!access.validRange(address, 8) or !as.writablePair(address)) return -14;
+    var ids: [2]usize = undefined;
+    var found: usize = 0;
+    for (t.fds, 0..) |slot, i| {
+        if (slot != null) continue;
+        ids[found] = i;
+        found += 1;
+        if (found == 2) break;
+    }
+    if (found != 2) return -24;
+    const stream = pipes.create(flags & pipes.nonblock != 0) orelse return -23;
+    for (ids, 0..) |fd, i| {
+        t.fds[fd] = .{ .pipe = .{ .stream = stream, .writer = i == 1 } };
+        t.cloexec[fd] = flags & pipes.cloexec != 0;
+        _ = access.writeU32(address + i * 4, @intCast(fd));
+    }
+    return 0;
+}
+
+pub fn dup2(t: *task.Task, oldfd: usize, newfd: usize) isize {
+    if (newfd >= task.MAX_FDS) return -9;
+    const desc = get(t, oldfd) orelse return -9;
+    if (oldfd == newfd) return @intCast(newfd);
+    _ = close(t, newfd);
+    t.fds[newfd] = desc;
+    t.cloexec[newfd] = false;
+    return @intCast(newfd);
 }

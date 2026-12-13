@@ -91,6 +91,9 @@ pub fn setupWithArgs(t: *task.Task, data: []const u8, argline: []const u8, args:
     };
 
     if (old) |previous| {
+        for (t.cloexec, 0..) |marked, fd| {
+            if (marked) _ = fdtable.close(t, fd);
+        }
         // The exec caller is on kernel CR3 until it releases the file buffer.
         if (t.borrowed_space) {
             scheduler.tasks[@intCast(t.parent_id)].state = .ready;

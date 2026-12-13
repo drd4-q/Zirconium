@@ -16,6 +16,7 @@ const isr = @import("../arch/isr.zig");
 const msr = @import("../arch/msr.zig");
 const scheduler = @import("scheduler.zig");
 const task = @import("task.zig");
+const pipes = @import("pipe.zig");
 const fdtable = @import("fdtable.zig");
 const pmm = @import("pmm.zig");
 const vmm = @import("vmm.zig");
@@ -151,10 +152,14 @@ pub fn dispatch(frame: *isr.InterruptFrame, t: *task.Task) void {
         SYS_ioctl => ret(frame, sysIoctl(t, a1, a2, a3)),
         SYS_fcntl => ret(frame, sysFcntl(t, a1, a2, a3)),
         SYS_dup => ret(frame, sysDup(t, a1)),
-        SYS_dup2, SYS_dup3 => ret(frame, sysDup2(t, a1, a2)),
-        // Pipes have no kernel implementation; failing honestly beats handing
-        // out fd numbers the caller then reads from/writes to.
-        SYS_pipe, SYS_pipe2 => ret(frame, ENOSYS),
+        SYS_dup2 => ret(frame, fdtable.dup2(t, a1, a2)),
+        SYS_dup3 => {
+            if (a1 == a2 or (a3 != 0 and a3 != pipes.cloexec)) return ret(frame, EINVAL);
+            const result = fdtable.dup2(t, a1, a2);
+            if (result >= 0) t.cloexec[a2] = a3 != 0;
+            ret(frame, result);
+        },
+        SYS_pipe, SYS_pipe2 => ret(frame, fdtable.makePipe(t, a1, if (nr == SYS_pipe2) a2 else 0)),
         SYS_poll, SYS_ppoll, SYS_select, SYS_pselect6 => ret(frame, 1),
         SYS_getcwd => ret(frame, sysGetcwd(a1, a2)),
         SYS_chdir => ret(frame, sysChdir(a1)),
@@ -224,6 +229,7 @@ fn sysWritev(t: *task.Task, fd: u64, iov_ptr: u64, iovcnt: u64) isize {
         const n = fdtable.write(t, @intCast(fd), buf);
         if (n < 0) return if (total > 0) total else n;
         total += n;
+        if (n < len) break;
     }
     return total;
 }
@@ -263,7 +269,8 @@ fn sysOpenat(t: *task.Task, dirfd: i64, path_ptr: u64, flags: u64) isize {
         .read = !want_write or (flags & O_RDWR != 0),
         .write = want_write,
         .create = flags & O_CREAT != 0,
-        .truncate = flags & O_TRUNC != 0,
+        .truncate = want_write and flags & O_TRUNC != 0,
+        .append = flags & 0x400 != 0,
     }) orelse return ENOENT;
 
     const fd = fdtable.alloc(t, .{ .file = handle }) orelse {
@@ -392,6 +399,11 @@ fn sysFstat(t: *task.Task, fd: u64, buf_ptr: u64) isize {
             if (!uaccess.writeU64(buf_ptr + 56, 1024)) break :blk EFAULT;
             break :blk 0;
         },
+        .pipe => blk: {
+            const result = writeStat(buf_ptr, false, 0);
+            if (result != 0) break :blk result;
+            break :blk if (uaccess.writeU32(buf_ptr + 24, 0o010600)) @as(isize, 0) else EFAULT;
+        },
         else => writeStat(buf_ptr, false, 0),
     };
 }
@@ -443,47 +455,40 @@ fn sysAccess(path_ptr: u64) isize {
 }
 
 fn sysFcntl(t: *task.Task, fd: u64, cmd: u64, arg: u64) isize {
-    const F_DUPFD: u64 = 0;
-    const F_GETFD: u64 = 1;
-    const F_SETFD: u64 = 2;
-    const F_GETFL: u64 = 3;
-    const F_SETFL: u64 = 4;
+    const desc = fdtable.get(t, fd) orelse return EBADF;
     return switch (cmd) {
-        F_DUPFD => blk: {
-            // Duplicate onto the lowest free fd >= arg.
-            const desc = fdtable.get(t, @intCast(fd)) orelse break :blk EBADF;
-            var cand: usize = @intCast(@min(arg, task.MAX_FDS));
-            while (cand < task.MAX_FDS) : (cand += 1) {
-                if (t.fds[cand] == null) {
-                    t.fds[cand] = desc;
-                    break :blk @intCast(cand);
-                }
+        0, 1030 => blk: { // F_DUPFD, F_DUPFD_CLOEXEC
+            if (arg >= task.MAX_FDS) return EINVAL;
+            for (arg..task.MAX_FDS) |i| {
+                if (t.fds[i] != null) continue;
+                t.fds[i] = desc;
+                t.cloexec[i] = cmd == 1030;
+                break :blk @intCast(i);
             }
-            break :blk -24; // EMFILE
+            break :blk -24;
         },
-        F_GETFD => 0,
-        F_SETFD => 0,
-        F_GETFL => 0o2, // O_RDWR
-        F_SETFL => 0,
-        else => 0,
+        1 => @intFromBool(t.cloexec[fd]),
+        2 => blk: {
+            t.cloexec[fd] = arg & 1 != 0;
+            break :blk 0;
+        },
+        3 => switch (desc) {
+            .pipe => |end| @as(isize, @intFromBool(end.writer)) | (if (end.flags().*) @as(isize, pipes.nonblock) else 0),
+            .file => |h| (if (h.flags.write) (if (h.flags.read) @as(isize, 2) else 1) else 0) | (if (h.flags.append) @as(isize, 0x400) else 0),
+            else => 2,
+        },
+        4 => blk: {
+            if (desc == .pipe) desc.pipe.flags().* = arg & pipes.nonblock != 0;
+            if (desc == .file) desc.file.flags.append = arg & 0x400 != 0;
+            break :blk 0;
+        },
+        else => EINVAL,
     };
 }
 
 fn sysDup(t: *task.Task, oldfd: u64) isize {
     const desc = fdtable.get(t, @intCast(oldfd)) orelse return EBADF;
     const newfd = fdtable.alloc(t, desc) orelse return -24; // EMFILE
-    return @intCast(newfd);
-}
-
-fn sysDup2(t: *task.Task, oldfd: u64, newfd: u64) isize {
-    if (oldfd >= task.MAX_FDS or newfd >= task.MAX_FDS) return EBADF;
-    const desc = fdtable.get(t, @intCast(oldfd)) orelse return EBADF;
-    // Linux: dup2(fd, fd) is a no-op. The close below would release the VFS
-    // slot and then re-install the same now-dangling *FileHandle, so the
-    // process would later read a different file (and run closeFn twice).
-    if (oldfd == newfd) return @intCast(newfd);
-    _ = fdtable.close(t, @intCast(newfd));
-    t.fds[@intCast(newfd)] = desc;
     return @intCast(newfd);
 }
 

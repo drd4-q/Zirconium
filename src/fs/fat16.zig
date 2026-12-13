@@ -657,7 +657,7 @@ fn fat16Open(fs: *vfs.FileSystem, path: []const u8, flags: vfs.OpenFlags) ?*vfs.
         }
     }
 
-    if (flags.create and flags.truncate and !file_cache[idx].is_dir) {
+    if (flags.write and flags.truncate and !file_cache[idx].is_dir) {
         freeChain(file_cache[idx].first_cluster);
         file_cache[idx].first_cluster = 0;
         file_cache[idx].file_size = 0;
@@ -772,6 +772,7 @@ fn fat16Write(fs: *vfs.FileSystem, handle: *vfs.FileHandle, buf: []const u8) usi
     _ = fs;
     if (handle.inode >= file_count) return 0;
     const fi = &file_cache[handle.inode];
+    if (handle.flags.append) handle.offset = fi.file_size;
     if (fi.is_dir or buf.len == 0) return 0;
     fi.cur_valid = false; // the chain may grow/relink under us
 

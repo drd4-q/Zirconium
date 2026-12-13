@@ -1,13 +1,11 @@
 fn syscall3(num: u64, arg1: u64, arg2: u64, arg3: u64) u64 {
-    return asm volatile (
-        "int $0x80"
+    return asm volatile ("int $0x80"
         : [ret] "={rax}" (-> u64),
         : [num] "{rax}" (num),
           [arg1] "{rdi}" (arg1),
           [arg2] "{rsi}" (arg2),
           [arg3] "{rdx}" (arg3),
-        : .{ .rcx = true, .r11 = true, .memory = true }
-    );
+        : .{ .rcx = true, .r11 = true, .memory = true });
 }
 
 const heap = @import("heap.zig");
@@ -41,12 +39,30 @@ fn recv(sockfd: u64, buf: []u8) u64 {
     return syscall3(73, sockfd, @intFromPtr(buf.ptr), buf.len);
 }
 
+fn testPipes() bool {
+    var ids: [2]u32 = undefined;
+    var byte: u8 = 0;
+    for ([_]u64{ 22, 293 }) |nr| {
+        if (syscall3(nr, @intFromPtr(&ids), if (nr == 293) 0x800 else 0, 0) != 0) return false;
+        if (nr == 293 and syscall3(2, ids[0], @intFromPtr(&byte), 1) != @as(u64, @bitCast(@as(i64, -11)))) return false;
+        byte = 42;
+        if (syscall3(1, ids[1], @intFromPtr(&byte), 1) != 1) return false;
+        if (syscall3(4, ids[1], 0, 0) != 0) return false;
+        byte = 0;
+        if (syscall3(2, ids[0], @intFromPtr(&byte), 1) != 1 or byte != 42) return false;
+        if (syscall3(2, ids[0], @intFromPtr(&byte), 1) != 0) return false;
+        if (syscall3(4, ids[0], 0, 0) != 0) return false;
+    }
+    return true;
+}
+
 pub export fn _start() callconv(.c) noreturn {
     write(1, "\n[USER] Hello from Ring 3 (user space)!\n");
     write(3, "[USER] Hello from Ring 3 (user space)!\n");
     write(3, "[USER-SERIAL] Hello from Ring 3!\n");
     @import("fpu_test.zig").run(3, write);
 
+    write(3, if (testPipes()) "[PIPE] OK native pipe/pipe2\n" else "[PIPE] FAIL native pipe/pipe2\n");
     const sock = socket();
     if (sock < 8) {
         write(1, "[USER-NET] Created socket via sys_socket\n");

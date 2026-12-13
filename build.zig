@@ -97,6 +97,23 @@ pub fn build(b: *std.Build) void {
     user2_exe.entry = .{ .symbol_name = "_start" };
     user2_exe.image_base = 0x3000000;
 
+    const stream = b.addExecutable(.{
+        .name = "stream",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/user/stream.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+        .use_llvm = true,
+    });
+    stream.entry = .{ .symbol_name = "_start" };
+    stream.image_base = 0x3000000;
+    const stream_blob = b.addRunArtifact(bin2zig);
+    stream_blob.addArg("-i");
+    stream_blob.addFileArg(stream.getEmittedBin());
+    stream_blob.addArg("-o");
+    const stream_src = stream_blob.addOutputFileArg("stream_bin.zig");
+
     // 2c. The guest driver for the hypervisor's own device.  It is a
     //     freestanding ring-3 program, exactly like the user tests, and it
     //     talks to the device through the shared protocol header.
@@ -218,6 +235,7 @@ pub fn build(b: *std.Build) void {
     exe.entry = .{ .symbol_name = "_start" };
 
     // Add generated binary array as a module import
+    exe.root_module.addAnonymousImport("stream_bin", .{ .root_source_file = stream_src });
     exe.root_module.addAnonymousImport("user_test_bin", .{
         .root_source_file = out_file,
     });

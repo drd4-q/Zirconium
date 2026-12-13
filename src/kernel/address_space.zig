@@ -104,6 +104,10 @@ pub const AddressSpace = struct {
     /// unmapped on purpose, since callers use this to decide whether they may
     /// write into a page they own.
     pub fn translate(self: AddressSpace, vaddr: u64) ?u64 {
+        return (self.userLeaf(vaddr) orelse return null) & vmm.PAGE_ADDR_MASK;
+    }
+
+    fn userLeaf(self: AddressSpace, vaddr: u64) ?u64 {
         const pml4: [*]const u64 = @ptrFromInt(self.pml4_phys);
         const pml4_e = pml4[@intCast((vaddr >> 39) & 0x1FF)];
         if (pml4_e & vmm.PAGE_PRESENT == 0) return null;
@@ -122,13 +126,32 @@ pub const AddressSpace = struct {
         const pt_e = pt[@intCast((vaddr >> 12) & 0x1FF)];
         if (pt_e & vmm.PAGE_PRESENT == 0) return null;
         if (pt_e & vmm.PAGE_USER == 0) return null;
-        return pt_e & vmm.PAGE_ADDR_MASK;
+        return pt_e;
+    }
+
+    /// pipe(2) returns two adjacent 32-bit descriptors, possibly spanning pages.
+    pub fn writablePair(self: AddressSpace, address: u64) bool {
+        const active = vmm.getCurrentCr3();
+        vmm.loadCr3(@import("scheduler.zig").kernel_cr3);
+        defer vmm.loadCr3(active);
+        for ([_]u64{ address, address + 7 }) |va| {
+            const entry = self.userLeaf(va) orelse return false;
+            if (entry & vmm.PAGE_WRITE == 0) return false;
+        }
+        return true;
     }
 
     /// Allocate and map `size` bytes of zeroed anonymous user memory at `vaddr`.
     /// Pages already present are left alone (so it is safe to call over a range
     /// that partially overlaps an existing mapping).
     pub fn allocUserRange(self: AddressSpace, vaddr_start: u64, size: u64, flags: u64) bool {
+        // In a pipeline later tasks can allocate page tables directly under
+        // the virtual ELF window of the current task. Walk the physical map.
+        const active = vmm.getCurrentCr3();
+        const kernel = @import("scheduler.zig").kernel_cr3;
+        const switch_map = kernel != 0 and active != kernel;
+        if (switch_map) vmm.loadCr3(kernel);
+        defer if (switch_map) vmm.loadCr3(active);
         if (size == 0) return false;
         if (vaddr_start +% size < vaddr_start) return false; // wrap
         const start = vaddr_start & ~@as(u64, 0xFFF);

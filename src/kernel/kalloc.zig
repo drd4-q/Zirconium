@@ -162,7 +162,9 @@ pub fn krealloc(ptr: [*]u8, new_size: usize) ?[*]u8 {
     const block: *BlockHeader = @ptrFromInt(addr - @sizeOf(BlockHeader));
 
     const aligned_new = (new_size + 15) & ~@as(usize, 15);
-    if (aligned_new <= @sizeOf(BlockHeader)) return null;
+    // The requested size describes payload only. A short append can grow
+    // a file within one alignment unit. Only alignment overflow is invalid.
+    if (aligned_new == 0) return null;
 
     // If current block is large enough, just return it
     if (block.size >= aligned_new) {
@@ -199,9 +201,8 @@ pub fn krealloc(ptr: [*]u8, new_size: usize) ?[*]u8 {
 }
 
 fn splitBlock(block: *BlockHeader, needed: usize) void {
-    // A zero/header-sized `needed` would place the new header exactly on the
-    // caller's data pointer and record a zero-size block.
-    if (needed <= @sizeOf(BlockHeader)) return;
+    // The next header follows the current header AND its aligned payload.
+    if (needed < MIN_BLOCK_SIZE) return;
     if (block.size < needed + @sizeOf(BlockHeader) + MIN_BLOCK_SIZE) return;
 
     const new_block_addr = @intFromPtr(block) + @sizeOf(BlockHeader) + needed;
