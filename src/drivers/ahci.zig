@@ -416,6 +416,9 @@ fn issue(port_no: u32, slot: usize, command: u8, lba: u64, bytes: usize) bool {
 
 fn serialTimeout(slot: usize) void {
     failed[slot] = true;
+    for (drives[0..drive_count]) |*d| if (d.slot_idx == slot) {
+        d.block_dev.timed_out = true;
+    };
     port.serialWrite("[AHCI] request timed out\n");
 }
 

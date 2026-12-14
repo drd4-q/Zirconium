@@ -60,11 +60,25 @@ fn flushPartition(dev: *blockdev.BlockDevice) bool {
 }
 
 pub fn getPartitionFromDev(dev: *blockdev.BlockDevice) ?*Partition {
-    var i: usize = 0;
-    while (i < partition_count) : (i += 1) {
-        if (partitions[i].online and &partitions[i].block_dev == dev) return &partitions[i];
-    }
-    return null;
+    if (dev.readFn != readPartSector) return null;
+    const part: *Partition = @fieldParentPtr("block_dev", dev);
+    return if (part.online) part else null;
+}
+
+/// A bounded view for the formatters, independent of the discovery slots.
+pub fn view(parent: *blockdev.BlockDevice, start: u64, count: u64) !Partition {
+    const total = blockdev.totalSectors(parent);
+    if (count == 0 or start >= total or count > total - start) return error.OutOfBounds;
+    return .{ .online = true, .parent_dev = parent, .start_lba = start, .sector_count = count, .block_dev = .{
+        .name = @splat(0),
+        .sector_size = parent.sector_size,
+        .max_sectors = parent.max_sectors,
+        .read_only = parent.read_only,
+        .readFn = readPartSector,
+        .writeFn = writePartSector,
+        .totalSectorsFn = totalPartSectors,
+        .flushFn = flushPartition,
+    } };
 }
 
 /// A mounted device blocks writes to every overlapping disk extent.
@@ -96,12 +110,7 @@ fn registerPartition(parent: *blockdev.BlockDevice, start_lba: u64, count: u64, 
     if (index == MAX_PARTITIONS) return;
 
     const p = &partitions[index];
-    p.online = true;
-    p.parent_dev = parent;
-    p.start_lba = start_lba;
-    p.sector_count = count;
-
-    @memset(p.block_dev.name[0..], 0);
+    p.* = view(parent, start_lba, count) catch return;
     const parent_name_len = std.mem.indexOfScalar(u8, &parent.name, 0) orelse parent.name.len;
     var suffix_buf: [3]u8 = undefined;
     const suffix = std.fmt.bufPrint(&suffix_buf, "{d}", .{part_num + 1}) catch unreachable;
@@ -109,15 +118,6 @@ fn registerPartition(parent: *blockdev.BlockDevice, start_lba: u64, count: u64, 
     @memcpy(p.block_dev.name[0..p_len], parent.name[0..p_len]);
     p.block_dev.name[p_len] = 'p';
     @memcpy(p.block_dev.name[p_len + 1 ..][0..suffix.len], suffix);
-    p.block_dev.sector_size = parent.sector_size;
-    p.block_dev.max_sectors = parent.max_sectors;
-    p.block_dev.read_only = parent.read_only;
-    p.block_dev.retained = false;
-    p.block_dev.readFn = readPartSector;
-    p.block_dev.writeFn = writePartSector;
-    p.block_dev.totalSectorsFn = totalPartSectors;
-    p.block_dev.flushFn = flushPartition;
-
     if (!blockdev.register(&p.block_dev)) {
         p.online = false;
         return;
@@ -147,6 +147,15 @@ pub fn disconnect(parent: *blockdev.BlockDevice) bool {
         retained = retained or entry.block_dev.retained;
     }
     return retained;
+}
+
+/// Keep retained siblings alive when the editor changes other extents.
+pub fn forgetUnmounted(parent: *blockdev.BlockDevice) void {
+    for (partitions[0..partition_count]) |*p| {
+        if (!p.online or p.parent_dev != parent or p.block_dev.retained) continue;
+        blockdev.unregister(&p.block_dev);
+        p.online = false;
+    }
 }
 
 pub fn scanAll() void {

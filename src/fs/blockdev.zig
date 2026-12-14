@@ -12,6 +12,7 @@ pub const BlockDevice = struct {
     max_sectors: usize = 1,
     read_only: bool = false,
     registration: u64 = 0,
+    timed_out: bool = false,
     // A mounted filesystem can retain this pointer after device removal.
     retained: bool = false,
 };

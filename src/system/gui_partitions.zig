@@ -1,4 +1,4 @@
-//! ZParted preview. The only storage callback exposed here is read().
+//! ZParted. All writes go through the confirmed operation executor.
 const std = @import("std");
 const ui = @import("gui_widgets.zig");
 const Rect = ui.Rect;
@@ -8,12 +8,8 @@ const partition = @import("../fs/partition.zig");
 const nvme = @import("../drivers/nvme.zig");
 const kb = @import("../drivers/keyboard.zig");
 const config = @import("config");
-const Reader = struct {
-    dev: *block.BlockDevice,
-    pub fn read(r: Reader, lba: u64, out: *model.Sector) !void {
-        if (!block.readSectors(r.dev, lba, 1, out)) return error.DiskReadFailed;
-    }
-};
+const executor = @import("../fs/partition_apply.zig");
+var outcome: [128]u8 = undefined;
 var snapshot: model.Snapshot = undefined;
 var plan: model.Plan = undefined;
 var device: usize = 0;
@@ -85,11 +81,11 @@ fn append(r: Row) void {
     rows[count] = r;
     count += 1;
 }
-fn rebuild() void {
+noinline fn rebuild() void {
     count = 0;
     if (plan.ready) {
         const t = &plan.preview;
-        for (t.parts, 0..) |slot, i| if (slot) |p| {
+        for (&t.parts, 0..) |slot, i| if (slot) |p| {
             append(.{ .range = p.key.range, .slot = i });
         };
         var cursor: u64 = 0;
@@ -102,7 +98,7 @@ fn rebuild() void {
             append(.{ .range = r, .legacy = true });
         };
     }
-    std.mem.sort(Row, rows[0..count], {}, struct {
+    std.mem.sortUnstable(Row, rows[0..count], {}, struct {
         fn less(_: void, a: Row, b: Row) bool {
             return a.range.first < b.range.first;
         }
@@ -140,15 +136,7 @@ fn reload() void {
     }
     const d = disks[device];
     name = d.name;
-    var mounts: [partition.MAX_PARTITIONS]model.Range = undefined;
-    var used: usize = 0;
-    for (partition.partitions[0..partition.partition_count]) |*p| {
-        if (!p.online or p.parent_dev != d or !p.block_dev.retained) continue;
-        mounts[used] = .{ .first = p.start_lba, .last = p.start_lba + p.sector_count - 1 };
-        used += 1;
-    }
-    const id = if (config.features.fat32) @import("../fs/fat32.zig").bootSystemId() else null;
-    snapshot.load(Reader{ .dev = d }, block.totalSectors(d), @intCast(d.sector_size), .{ .boot_device = d.retained, .read_only = d.read_only, .boot_id = id, .mounted = mounts[0..used] }) catch |err| {
+    executor.inspect(d, &snapshot) catch |err| {
         message = @errorName(err);
         return;
     };
@@ -162,9 +150,9 @@ fn reload() void {
 }
 fn enabled(a: Focus) bool {
     if (a == .disk or a == .table or a == .queue) return true;
-    if (!loaded or snapshot.locked or snapshot.health == .unsupported or a == .apply) return false;
+    if (!loaded or snapshot.locked or snapshot.health == .unsupported) return false;
     switch (a) {
-        .undo, .clear => return plan.len != 0,
+        .apply, .undo, .clear => return plan.len != 0,
         .gpt => return plan.len == 0 and snapshot.nmounts == 0,
         .primary, .backup => return plan.len == 0 and snapshot.nmounts == 0 and !plan.ready and snapshot.valid[if (a == .primary) 0 else 1],
         else => {},
@@ -192,7 +180,7 @@ fn begin(a: Focus) void {
             move(1);
             return;
         },
-        .table, .queue, .apply => return,
+        .table, .queue => return,
         .undo => {
             plan.undo() catch |e| {
                 message = @errorName(e);
@@ -212,11 +200,32 @@ fn begin(a: Focus) void {
     modal = a;
     cancel = false;
     input.len = 0;
-    target = if (a == .gpt or a == .primary or a == .backup) diskName() else if (rows[selected].slot) |i| fmt(&prompt, "{s}p{d}", .{ diskName(), i + 1 }) else "";
+    target = if (a == .apply or a == .gpt or a == .primary or a == .backup) diskName() else if (rows[selected].slot) |i| fmt(&prompt, "{s}p{d}", .{ diskName(), i + 1 }) else "";
 }
-fn commit(a: Focus) !void {
+noinline fn commit(a: Focus) !void {
     if (a != .new and a != .label and !std.mem.eql(u8, target, input.value())) return error.NameMismatch;
     if (pending_label != null and !std.mem.eql(u8, target, input.value())) return error.NameMismatch;
+    if (a == .apply) {
+        modal = null;
+        focus = .table;
+        var result: executor.Report = .{};
+        executor.execute(diskName(), &plan, &result) catch |err| {
+            if (result.started) reload();
+            const state: []const u8 = if (result.started) "Partial write possible" else "No writes";
+            message = if (result.slot == 0)
+                fmt(&outcome, "{s} / {s}: {s}", .{ state, result.step, @errorName(err) })
+            else
+                fmt(&outcome, "{s} / {s} p{d}: {s}", .{ state, result.step, result.slot, @errorName(err) });
+            @import("root").serial.serialWrite("[ZPARTED] ");
+            @import("root").serial.serialWrite(message);
+            @import("root").serial.serialWrite("\n");
+            return;
+        };
+        reload();
+        if (loaded) message = "Applied and verified";
+        @import("root").serial.serialWrite("[ZPARTED] Applied and verified\n");
+        return;
+    }
     const op: model.Operation = pending_label orelse switch (a) {
         .gpt => .{ .fresh = plan.nextGuid() },
         .primary, .backup => .{ .recover = if (a == .primary) .primary else .backup },
@@ -307,6 +316,7 @@ pub fn key(k: u8) void {
         kb.KEY_LEFT, kb.KEY_UP => move(-1),
         kb.KEY_RIGHT, kb.KEY_DOWN => move(1),
         '\n', '\r' => begin(focus),
+        'a' => begin(.apply),
         'n' => begin(.new),
         'g' => begin(.gpt),
         'u' => begin(.undo),
@@ -449,7 +459,7 @@ pub fn draw(b: Rect) void {
     const title = b.sub(10, b.h - 140, b.w - 20, 28);
     title.fill(ui.panel);
     const len = if (loaded) plan.len else 0;
-    title.sub(10, 0, title.w - 20, 28).text(fmt(&buf, "Pending operations  ({d})       Preview only  /  Apply disabled", .{len}), if (focus == .queue) ui.accent else ui.muted, ui.panel);
+    title.sub(10, 0, title.w - 20, 28).text(fmt(&buf, "Pending operations  ({d})       A  Apply   /   U  Undo", .{len}), if (focus == .queue) ui.accent else ui.muted, ui.panel);
     for (q.first..@min(len, q.first + q.capacity())) |i| {
         const line = q.row(i);
         const bg: u32 = if (i == pending and focus == .queue) ui.selected else ui.paper;
@@ -461,12 +471,13 @@ pub fn draw(b: Rect) void {
     if (modal) |a| {
         const d = ui.Dialog.init(b);
         const title_text = switch (a) {
+            .apply => fmt(&buf, "Write {d} operations! Type {s}", .{ plan.len, target }),
             .new => fmt(&buf, "New partition   /   Size in MiB (1 - {d})", .{maxMiB(rows[selected])}),
             .label => if (pending_label != null) fmt(&buf, "Change label   /   Type {s} to confirm", .{target}) else "Volume label   /   Up to 11 characters",
             else => fmt(&buf, "{s}   /   Type {s} to confirm", .{ if (a == .gpt) @as([]const u8, "Replace GPT") else @tagName(a), target }),
         };
         const hint = if (std.mem.eql(u8, message, "InvalidSize")) "Choose a size within the free space" else if (std.mem.eql(u8, message, "NameMismatch")) "Enter the exact device name shown above" else message;
-        d.draw(title_text, hint, "Queue", cancel);
+        d.draw(title_text, if (a == .apply and hint.len == 0) "Data may be lost. This cannot be undone." else hint, if (a == .apply) "Apply" else "Queue", cancel);
         input.draw(d.field);
     }
 }

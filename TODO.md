@@ -95,12 +95,18 @@
       chooser, proportional map with text labels and free space, table,
       pending operations, undo and clear. Test keyboard and mouse in QEMU.
       Display unsupported 4K namespaces and keep MBR read-only.
-      Launch with `zparted` or F8 then Z. Apply stays disabled until 16.3.
+      Launch with `zparted` or F8 then Z. Press A and type the disk name to apply.
       Run `python3 tools/test_partition_gui.py --iso kernel.iso` on a production ISO.
-- [ ] Stage 16.3. Connect Apply to the storage layer. Recheck boot identity,
+- [x] Stage 16.3. Connect Apply to the storage layer. Recheck boot identity,
       mounted ranges and device name confirmation. Test write/flush failures
       on temporary QEMU images, including recovery from a sole valid backup.
       Verify both copies after rescan and report partial writes.
+      Test ZParted with tools/test_partition_gui.py (mcopy for live USB).
+      Editing is limited to standard GPT layouts with 512-byte sectors.
+      Renaming FAT32 volumes needs a safe slot in the first root cluster.
+      Boot protection uses the installed disk ID and a Limine config match
+      for create_usb.sh media. The kernel logger can independently write
+      KERNEL.LOG to auto-mounted FAT32 at boot. Use ZLOG for a separate sink.
 - [ ] Stage 17. Share the planner and existing installer logic with graphical
       install. Preview layout, show progress and SHA-256 verification. Preserve
       foreign ESP contents for side-by-side installs. Make the tested GUI the

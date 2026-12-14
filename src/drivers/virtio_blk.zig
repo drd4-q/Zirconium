@@ -95,6 +95,7 @@ const Disk = struct {
                 // reserved and reject subsequent requests to this disk.
                 self.failed = true;
                 port.outb(self.base + device_status, status_ack | status_driver | status_driver_ok | status_failed);
+                self.dev.timed_out = true;
                 serial.serialWrite("[VIRTIO-BLK] request timed out\n");
                 return false;
             }

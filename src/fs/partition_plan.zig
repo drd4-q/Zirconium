@@ -45,13 +45,13 @@ pub const Table = struct {
         const r = key.range;
         if (r.first > r.last or r.first < t.usable.first or r.last > t.usable.last) return error.OutOfBounds;
         if (same(key.guid, zero) or same(key.guid, t.disk)) return error.InvalidGuid;
-        for (t.parts) |slot| if (slot) |p| {
+        for (&t.parts) |slot| if (slot) |p| {
             if (same(key.guid, p.key.guid)) return error.DuplicateGuid;
             if (r.overlaps(p.key.range)) return error.Overlap;
         };
     }
     pub fn find(t: *const Table, key: Key) !usize {
-        for (t.parts, 0..) |slot, i| if (slot) |p| {
+        for (&t.parts, 0..) |slot, i| if (slot) |p| {
             if (std.meta.eql(key, p.key)) return i;
         };
         return error.StaleTarget;
@@ -61,7 +61,7 @@ pub const Table = struct {
         var start = @max(cursor, t.usable.first);
         while (start <= t.usable.last) {
             var end = t.usable.last;
-            for (t.parts) |slot| {
+            for (&t.parts) |slot| {
                 const p = slot orelse continue;
                 const r = p.key.range;
                 if (r.last < start) continue;
@@ -124,6 +124,8 @@ pub const Guard = struct {
 };
 pub const Snapshot = struct {
     sectors: u64,
+    fingerprint: [32]u8 = @splat(0),
+    registration: u64 = 0,
     health: Health = .unsupported,
     tables: [2]Table = .{ .{}, .{} },
     valid: [2]bool = .{ false, false },
@@ -134,7 +136,7 @@ pub const Snapshot = struct {
     nmounts: usize = 0,
 
     /// Reader supplies read(lba, *Sector) !void on the whole device.
-    pub fn load(s: *Snapshot, reader: anytype, sectors: u64, sector_size: u32, guard: Guard) !void {
+    pub noinline fn load(s: *Snapshot, reader: anytype, sectors: u64, sector_size: u32, guard: Guard) !void {
         s.* = .{ .sectors = sectors, .locked = guard.boot_device or guard.read_only };
         if (sector_size != 512 or sectors < 68) return;
         if (guard.mounted.len > s.mounts.len) return error.TooManyMounts;
@@ -260,7 +262,7 @@ pub const Plan = struct {
         if (same(g, zero) or same(g, p.preview.disk)) return true;
         for (&p.source.tables) |*t| {
             if (same(t.disk, g)) return true;
-            for (t.parts) |slot| if (slot) |part| {
+            for (&t.parts) |slot| if (slot) |part| {
                 if (same(part.key.guid, g)) return true;
             };
         }
@@ -306,7 +308,7 @@ pub const Plan = struct {
         };
         for (&p.source.tables, 0..) |*t, i| {
             if (!p.source.valid[i]) continue;
-            for (t.parts) |slot| if (slot) |part| {
+            for (&t.parts) |slot| if (slot) |part| {
                 if (k.range.overlaps(part.key.range)) return true;
             };
         }
@@ -316,7 +318,7 @@ pub const Plan = struct {
         p.len = 0;
         p.reset();
     }
-    pub fn validate(p: *Plan) !void {
+    pub noinline fn validate(p: *Plan) !void {
         const n = p.len;
         p.clear();
         while (p.len < n) : (p.len += 1) p.apply(p.queue[p.len]) catch |err| {
@@ -329,7 +331,7 @@ pub const Plan = struct {
     /// The executor must use source.tables[1] for this prefix, even if the
     /// preview already contains further edits or a new disk GUID.
     pub fn repairPrimaryFirst(p: *const Plan) bool {
-        return !p.source.valid[0] and p.source.valid[1];
+        return p.source.valid[1] and (!p.source.valid[0] or (p.len > 0 and p.queue[0] == .recover and p.queue[0].recover == .backup));
     }
     pub fn metadataPhases(p: *const Plan) ![]const Phase {
         if (!p.ready or p.len == 0 or p.source.locked) return error.NoPlan;
@@ -405,12 +407,14 @@ pub const Plan = struct {
                 else => return error.UnknownFilesystem,
             }
             part.fs = op.format.fs;
-            part.label = @splat(' ');
+            part.label = if (part.fs == .fat16) "ZIRCONIUM  ".* else "NO NAME    ".*;
             t.entries[i][0..16].* = basic_data;
         } else {
             if (part.fs == .empty) return error.FormatFirst;
             for (op.label.text) |c| if (c < 32 or c > 126 or mem.findScalar(u8, "\"*+,./:;<=>?[\\]|", c) != null) return error.InvalidLabel;
+            if (op.label.text[0] == ' ') return error.InvalidLabel;
             part.label = op.label.text;
+            for (&part.label) |*c| c.* = std.ascii.toUpper(c.*);
         }
     }
 };

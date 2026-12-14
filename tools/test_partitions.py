@@ -37,6 +37,25 @@ def image(folder, name, ranges=()):
     return path
 
 
+def usb_fixture(folder):
+    """MBR + FAT32 with the live boot config, as produced by create_usb.sh."""
+    path = image(folder, "live")
+    volume = folder / "live.fat"
+    with volume.open("xb") as v:
+        v.truncate(SIZE - 2048 * 512)
+    run("mkfs.fat", "-F", "32", volume)
+    run("mcopy", "-i", volume, ROOT / "limine.conf", "::limine.conf")
+    run("fsck.fat", "-n", volume)
+    with path.open("r+b") as dest, volume.open("rb") as source:
+        dest.seek(446)
+        dest.write(struct.pack("<B3xB3xII", 0, 0x0c, 2048, SIZE // 512 - 2048))
+        dest.seek(510)
+        dest.write(b"\x55\xaa")
+        dest.seek(2048 * 512)
+        shutil.copyfileobj(source, dest)
+    return path
+
+
 def digest(path):
     with path.open("rb") as f:
         return hashlib.file_digest(f, "sha256").digest()

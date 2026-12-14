@@ -104,6 +104,9 @@ const Controller = struct {
             if (c.reg(0x1c).* & 2 != 0 or tsc.read() -% start >= budget) {
                 // A late DMA must never land in another command's buffer.
                 c.failed = true;
+                if (tsc.read() -% start >= budget) for (namespaces[0..namespace_count]) |*ns| if (ns.ctrl == c) {
+                    ns.dev.timed_out = true;
+                };
                 serial.serialWrite("[NVME] fatal status or command timeout\n");
                 return false;
             }
