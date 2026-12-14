@@ -176,6 +176,8 @@ def main():
     repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
     print(f"[TEST RUNNER] Project Root: {repo_root}")
 
+    run_command([sys.executable, "tools/test_partitions.py"], cwd=repo_root)
+
     # 1. Build kernel (ReleaseFast, same as run.sh)
     run_command(["zig", "build", "-Drelease", "-Dselftest=true"], cwd=repo_root)
     patch_kernel_iso(repo_root)

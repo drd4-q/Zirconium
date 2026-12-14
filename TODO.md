@@ -87,17 +87,22 @@
 
 ### Partition editor and graphical installation
 
-- [ ] Stage 16. Assess a GParted port, including gtkmm and libparted. If the
-      upstream stack cannot run on Zirconium, use the native GUI and blockdev
-      for the same workflow. Include the device chooser, proportional partition
-      map, free space, a details table and pending operations with undo, clear
-      and explicit apply. Only offer operations supported by the storage layer.
-- [ ] Stage 17. Test the editor with keyboard and mouse on temporary QEMU
-      images. Verify cancellation, mounted-volume refusal and disk identity
-      before writing. Once validated, make it the default for interactive
-      `install` on a graphical console. Keep `install <disk>` and serial
-      operation available. Show the destination and destructive changes
-      before confirmation.
+- [x] Stage 16.1. Native Zig partition planner for ZParted. Read up to 128
+      standard GPT entries directly, check both header and array CRCs, retain
+      raw entries and replay operations by GUID and LBA range. Host checks
+      in tools/test_partitions.py require Zig 0.17, sgdisk and dosfstools.
+- [ ] Stage 16.2. Embed ZParted in the desktop with shared widgets, disk
+      chooser, proportional map with text labels and free space, table,
+      pending operations, undo and clear. Test keyboard and mouse in QEMU.
+      Display unsupported 4K namespaces and keep MBR read-only.
+- [ ] Stage 16.3. Connect Apply to the storage layer. Recheck boot identity,
+      mounted ranges and device name confirmation. Test write/flush failures
+      on temporary QEMU images, including recovery from a sole valid backup.
+      Verify both copies after rescan and report partial writes.
+- [ ] Stage 17. Share the planner and existing installer logic with graphical
+      install. Preview layout, show progress and SHA-256 verification. Preserve
+      foreign ESP contents for side-by-side installs. Make the tested GUI the
+      interactive default and retain serial install <disk>.
 
 ### Networking
 - [x] DNS resolver (UDP to 10.0.2.3)
