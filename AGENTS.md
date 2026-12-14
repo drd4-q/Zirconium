@@ -135,6 +135,7 @@ multi-controller USB, and — when `disk.img` exists — one with
 | `tools/test_install.py --ovmf-code CODE.fd --ovmf-vars VARS.fd --profile all --errors` | Installs from a production ISO onto temporary virtio, AHCI and USB images. Boots without the ISO, checks module hashes and exercises refusal and error paths. |
 | `tools/test_boot_modules.py` | Compares module sizes and SHA-256 from guest serial with host files. Accepts production ISOs built from the same kernel and optional OVMF firmware. |
 | `tools/test_gpt.py` | Replaces a partition table in QEMU, checks live rediscovery and verifies the image with `sgdisk -v`. Run against a production ISO. |
+| `tools/test_disk_perf.py` | Copies a non-aligned FAT16 file in QEMU on virtio MSI-X, AHCI MSI and virtio without vectors. Checks eight-sector DMA, interrupt counts, four CPUs and WC on standard VGA with 64 MiB VRAM. Requires a production ISO and mtools. |
 | `tools/test_disk_safety.py` | Boots `kernel.iso` with temporary disks, checks `lsblk`, confirmation and mount refusal, compares SHA-256 hashes, and injects write/cache-flush errors. The optional `--case timeout` requires QEMU blkdebug with `delay-ns` support. |
 | `tools/create_guest_disk.py` | Builds the sample guest kernels and copies them into `disk.img` under `/vms/`. |
 
@@ -450,11 +451,11 @@ syscall RSP with interrupts disabled. The original user frame and FPU image
 remain on the syscall stack.
 
 `scheduler.waits` stores one tagged entry per blocked task on the BSP. Child
-exit wakes a matching waiter. Sleep uses a timer deadline. Console, TCP and
-virtio reads retry from syscall context on ticks. The legacy virtio driver
-parks slow reads of open descriptors after a short poll. The reader owns the
-single request chain until the read completes, so other syscall entries wait
-during that interval. Boot and loader I/O remain synchronous.
+exit wakes a matching waiter. Sleep uses a timer deadline. Console and TCP reads retry
+on ticks. AHCI and virtio-blk completion interrupts wake the parked reader.
+The reader owns the current request and VFS cursor until the read completes,
+so other syscall entries wait during that interval. LAPIC ticks allow a
+deadline check if a message is lost. Boot and loader I/O stay synchronous.
 `python3 tools/test_blocking.py` uses a production ISO, Zig and mtools.
 It checks a virtio file read, overlapping sleeps, delayed serial input,
 XMM preservation and wait4. The shell logs cumulative `idle_ticks` for timer
@@ -489,6 +490,33 @@ and each task now also owns its normal user stack page tables.
 Win32 calls run on the BSP with interrupts masked. Large string and formatting buffers
 share one 8 KiB scratch area outside the stack. The formatter and string handlers have
 separate frames so their calls leave room for `cFormat` and VFS work in Debug builds.
+
+**Block I/O and PCI interrupts.** `src/drivers/driver.zig` probes the
+enumerated PCI list and assigns BSP LAPIC vectors 80–88 (decimal).
+Keep the assembly stubs, IDT entries and dispatch range in sync. The ISR
+acknowledges the device and wakes the reader before LAPIC EOI. AHCI uses
+MSI after IDENTIFY. Legacy virtio-blk reads capacity at I/O offset 20
+before enabling MSI-X, then binds queue 0 to table entry 0 at offset 22.
+Devices without a usable vector fall back to bounded polling.
+
+Block devices default to one sector per command. Partitions inherit
+`max_sectors` from their parent. AHCI and virtio-blk use 32 KiB static
+DMA buffers and accept up to 64 sectors per command. Never reuse a buffer
+after a timeout while hardware may still own it. The first successful
+multi-sector read and write log the batch size, mode and interrupt count.
+FAT16 transfers whole clusters. FAT32 groups aligned sectors within a
+cluster. Installer and update verification check each link of a newly
+written contiguous chain before hashing the data in batches.
+
+**Framebuffer write combining.** The PCI boot stage plans variable MTRRs
+before AP startup for a verified framebuffer matching a prefetchable
+display BAR. QEMU standard VGA has a dedicated VRAM BAR. Other adapters
+use only complete framebuffer pages. A single covering UC range can be
+split while keeping surrounding memory UC. Conflicting mappings or too
+few slots leave the firmware configuration intact. APs apply the same
+plan before going online. Use `-vga std -global VGA.vgamem_mb=64` to test
+WC on SeaBIOS and OVMF. A 16 MiB aperture can require more free slots
+than OVMF provides. The serial WC marker follows register readback.
 
 **NX / user isolation:** `entry.S` sets EFER.NXE (bit 11) and marks the identity map
 non-executable through PTE bit 63. The AP trampoline's

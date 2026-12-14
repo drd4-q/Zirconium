@@ -14,7 +14,8 @@ const queue_size = 12;
 const queue_select = 14;
 const queue_notify = 16;
 const device_status = 18;
-const config_offset = 20; // No MSI-X.
+const config_offset = 20; // Read capacity before enabling MSI-X.
+const driver = @import("driver.zig");
 
 const status_ack = 1;
 const status_driver = 2;
@@ -32,7 +33,7 @@ const Used = extern struct { id: u32, len: u32 };
 const Header = extern struct { kind: Operation, reserved: u32 = 0, sector: u64 };
 const Request = struct {
     header: Header,
-    data: [blockdev.SECTOR_SIZE]u8,
+    data: driver.Dma,
     status: u8,
 };
 
@@ -48,6 +49,7 @@ const Disk = struct {
     used_ring: [*]const volatile Used,
     request: Request,
     failed: bool = false,
+    completion: driver.Completion = .{},
 
     fn submit(self: *Disk, operation: Operation, sector: u64, data: []u8) bool {
         if (self.failed) return false;
@@ -55,7 +57,7 @@ const Disk = struct {
         self.request.status = 0xff;
         const has_data = operation != .flush;
         const status_index: u16 = if (has_data) 2 else 1;
-        if (operation == .write) @memcpy(&self.request.data, data);
+        if (operation == .write) @memcpy(self.request.data.bytes[0..data.len], data);
         self.descriptors[0] = .{
             .address = @intFromPtr(&self.request.header),
             .len = @sizeOf(Header),
@@ -63,8 +65,8 @@ const Disk = struct {
             .next = 1,
         };
         if (has_data) self.descriptors[1] = .{
-            .address = @intFromPtr(&self.request.data),
-            .len = blockdev.SECTOR_SIZE,
+            .address = self.request.data.address(),
+            .len = @intCast(data.len),
             .flags = desc_next | (if (operation == .read) @as(u16, desc_write) else 0),
             .next = status_index,
         };
@@ -85,7 +87,9 @@ const Disk = struct {
 
         const start = tsc.read();
         const deadline_cycles = @max(tsc.frequency, 1_000_000_000) * (if (has_data) @as(u64, 1) else 5);
-        while (self.used_index.* != expected) {
+        while (true) {
+            const prior = self.completion.snapshot();
+            if (self.used_index.* == expected) break;
             if (tsc.read() -% start >= deadline_cycles) {
                 // The device can still own this chain. Keep its DMA buffers
                 // reserved and reject subsequent requests to this disk.
@@ -94,26 +98,20 @@ const Disk = struct {
                 serial.serialWrite("[VIRTIO-BLK] request timed out\n");
                 return false;
             }
-            // Keep fast completions cheap. A slow descriptor read can
-            // park until the next poll without holding the CPU.
-            const sched = @import("../kernel/scheduler.zig");
-            if (sched.disk_reader >= 0 and sched.current_task == sched.disk_reader and
-                tsc.read() -% start > tsc.frequency / 10000)
-            {
-                sched.waitDisk();
-            } else asm volatile ("pause");
+            self.completion.wait(prior);
         }
         asm volatile ("lfence" ::: .{ .memory = true });
         const used = self.used_ring[index % self.size];
         const status = @as(*volatile u8, &self.request.status).*;
-        const expected_len: u32 = if (operation == .read) blockdev.SECTOR_SIZE + 1 else 1;
+        const expected_len: u32 = if (operation == .read) @intCast(data.len + 1) else 1;
         if (status != 0 or used.id != 0 or used.len != expected_len) {
             serial.serialWrite("[VIRTIO-BLK] request failed, status=");
             serial.serialWriteDec(status);
             serial.serialWrite("\n");
             return false;
         }
-        if (operation == .read) @memcpy(data, &self.request.data);
+        if (operation == .read) @memcpy(data, self.request.data.bytes[0..data.len]);
+        self.completion.report(operation == .write, data.len);
         return true;
     }
 };
@@ -139,18 +137,18 @@ fn outl(addr: u16, value: u32) void {
 }
 
 fn diskFor(dev: *blockdev.BlockDevice) *Disk {
-    return @fieldParentPtr("dev", dev);
+    return @alignCast(@fieldParentPtr("dev", dev));
 }
 
 fn read(dev: *blockdev.BlockDevice, sector: u64, buf: []u8) bool {
     const disk = diskFor(dev);
-    if (buf.len != blockdev.SECTOR_SIZE or sector >= disk.sectors) return false;
+    if (!driver.Dma.valid(buf.len, sector, disk.sectors)) return false;
     return disk.submit(.read, sector, buf);
 }
 
 fn write(dev: *blockdev.BlockDevice, sector: u64, buf: []const u8) bool {
     const disk = diskFor(dev);
-    if (dev.read_only or buf.len != blockdev.SECTOR_SIZE or sector >= disk.sectors) return false;
+    if (dev.read_only or !driver.Dma.valid(buf.len, sector, disk.sectors)) return false;
     return disk.submit(.write, sector, @constCast(buf));
 }
 
@@ -167,18 +165,24 @@ fn flush(dev: *blockdev.BlockDevice) bool {
 
 pub fn init() void {
     if (disk_count != 0) return;
-    for (pci.devices[0..pci.device_count]) |*dev| {
-        if (blockdev.device_count == blockdev.MAX_DEVICES) break;
-        if (dev.vendor_id != 0x1af4) continue;
-        if (dev.device_id == 0x1042) {
-            serial.serialWrite("[VIRTIO-BLK] modern (MMIO) virtio-blk is unsupported, skipping\n");
-        } else if (dev.device_id == 0x1001 and dev.bar0 & 1 != 0) {
-            initDisk(dev);
-        }
-    }
+    driver.probe(matches, initDisk);
+}
+
+fn matches(dev: *const pci.PciDevice) bool {
+    return dev.vendor_id == 0x1af4 and (dev.device_id == 0x1042 or (dev.device_id == 0x1001 and dev.bar0 & 1 != 0));
+}
+
+fn onInterrupt(ctx: *anyopaque) void {
+    const disk: *Disk = @ptrCast(@alignCast(ctx));
+    disk.completion.notify();
 }
 
 fn initDisk(pci_dev: *const pci.PciDevice) void {
+    if (blockdev.device_count == blockdev.MAX_DEVICES) return;
+    if (pci_dev.device_id == 0x1042) {
+        serial.serialWrite("[VIRTIO-BLK] modern (MMIO) virtio-blk is unsupported, skipping\n");
+        return;
+    }
     const bar = pci_dev.bar0 & ~@as(u32, 3);
     if (bar == 0 or bar > 0xffe0) return;
     const base: u16 = @intCast(bar);
@@ -216,6 +220,7 @@ fn initDisk(pci_dev: *const pci.PciDevice) void {
         .dev = .{
             .name = name,
             .readFn = read,
+            .max_sectors = driver.Dma.sectors,
             .writeFn = write,
             .totalSectorsFn = totalSectors,
             .flushFn = flush,
@@ -231,10 +236,16 @@ fn initDisk(pci_dev: *const pci.PciDevice) void {
         .used_ring = @ptrFromInt(@intFromPtr(ring) + used_offset + 4),
         .request = undefined,
     };
-    disk.available[0] = 1; // Suppress interrupts on the polled queue.
+
     if (!blockdev.register(&disk.dev)) return;
     asm volatile ("sfence" ::: .{ .memory = true });
     outl(base + queue_pfn, @intCast(@intFromPtr(ring) / 4096));
+    disk.completion.mode = driver.interrupt(pci_dev, .msix, disk, onInterrupt);
+    if (disk.completion.mode == .msix) {
+        port.outw(base + 22, 0); // queue 0 uses table entry 0
+        if (port.inw(base + 22) != 0) disk.completion.mode = .poll;
+    }
+    disk.available[0] = @intFromBool(disk.completion.mode == .poll);
     port.outb(base + device_status, status_ack | status_driver | status_driver_ok);
     disk_count += 1;
 

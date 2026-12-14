@@ -241,6 +241,8 @@ fn stagePci() void {
             serial.serialWrite("[BOOT] Console on the PCI display adapter\n");
         }
     }
+    if (fb.active and fb.verified and @import("../arch/smp.zig").cpuOnline() == 0)
+        @import("../arch/mtrr.zig").init(fb.fb_addr, @as(u64, fb.boot_pitch) * fb.boot_height);
 }
 
 fn stageStorage() void {

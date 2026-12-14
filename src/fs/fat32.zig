@@ -686,6 +686,14 @@ fn fat32Read(fs: *vfs.FileSystem, handle: *vfs.FileHandle, buf: []u8) usize {
         const in_cluster: usize = @intCast(pos % cluster_size);
         const sector_in_cluster = in_cluster / SECTOR_SIZE;
         const within: usize = in_cluster % SECTOR_SIZE;
+        const full = @min(wanted - written, cluster_size - in_cluster) / SECTOR_SIZE;
+        if (within == 0 and full != 0) {
+            const bytes = full * SECTOR_SIZE;
+            if (!blockdev.readSectors(volume.fat_dev orelse break, clusterToSector(current) + sector_in_cluster, full, buf[written..][0..bytes])) break;
+            written += bytes;
+            pos += bytes;
+            continue;
+        }
         var sector_buf: [SECTOR_SIZE]u8 = undefined;
         if (!readSector(clusterToSector(current) + sector_in_cluster, &sector_buf)) break;
         const chunk = @min(wanted - written, SECTOR_SIZE - within);
@@ -719,6 +727,14 @@ fn fat32Write(fs: *vfs.FileSystem, handle: *vfs.FileHandle, buf: []const u8) usi
         const in_cluster: usize = @intCast(pos % cluster_size);
         const sector_in_cluster = in_cluster / SECTOR_SIZE;
         const within = in_cluster % SECTOR_SIZE;
+        const full = @min(buf.len - written, cluster_size - in_cluster) / SECTOR_SIZE;
+        if (within == 0 and full != 0) {
+            const bytes = full * SECTOR_SIZE;
+            if (!blockdev.writeSectors(volume.fat_dev orelse break, clusterToSector(current) + sector_in_cluster, full, buf[written..][0..bytes])) break;
+            written += bytes;
+            pos += bytes;
+            continue;
+        }
         var sector_buf: [SECTOR_SIZE]u8 = undefined;
         if (!readSector(clusterToSector(current) + sector_in_cluster, &sector_buf)) break;
         const chunk = @min(buf.len - written, SECTOR_SIZE - within);
@@ -1098,7 +1114,12 @@ pub fn format(dev: *blockdev.BlockDevice) error{ Mounted, ReadOnly, UnsupportedG
                 break :blk &buf;
             },
         };
-        if (!blockdev.writeSectors(dev, sector, 1, contents)) return error.WriteFailed;
+        // Pack zero runs without crossing the start of either FAT.
+        if (sector >= format_reserved and sector < data and (sector - format_reserved) % layout.fat_sectors != 0) {
+            const n = layout.fat_sectors - (sector - format_reserved) % layout.fat_sectors;
+            if (!blockdev.writeZeros(dev, sector, n)) return error.WriteFailed;
+            sector += n - 1;
+        } else if (!blockdev.writeSectors(dev, sector, 1, contents)) return error.WriteFailed;
     }
     if (!blockdev.writeSectors(dev, 0, 1, &boot)) return error.WriteFailed;
     if (!blockdev.flush(dev)) return error.FlushFailed;
@@ -1183,8 +1204,10 @@ fn writeRun(first: u32, bytes: []const u8) !void {
     }
     volume.next_alloc_hint = end;
 
-    var remaining = bytes;
-    for (0..@as(usize, count) * volume.sectors_per_cluster) |i| {
+    const full = bytes.len / SECTOR_SIZE;
+    if (!blockdev.writeSectors(volume.fat_dev orelse return error.WriteFailed, clusterToSector(first), full, bytes)) return error.WriteFailed;
+    var remaining = bytes[full * SECTOR_SIZE ..];
+    for (full..@as(usize, count) * volume.sectors_per_cluster) |i| {
         var sector: [SECTOR_SIZE]u8 = @splat(0);
         const n = @min(remaining.len, sector.len);
         @memcpy(sector[0..n], remaining[0..n]);
@@ -1201,23 +1224,32 @@ fn verifyFile(file: EspFile) !void {
     try verifyChain(entryFirst(&entry.raw), file.bytes);
 }
 
+// Only the shell installer and updater use this scratch space. Both
+// write consecutive clusters. Validate every link before reading runs.
+var verify_buffer: [64 * SECTOR_SIZE]u8 = undefined;
 fn verifyChain(first: u32, bytes: []const u8) !void {
     const Sha = std.crypto.hash.sha2.Sha256;
     var hash = Sha.init(.{});
-    var cluster = first;
-    var left = bytes.len;
-    while (left > 0) {
-        const link = fatEntry(cluster) orelse return error.VerifyFatFailed;
-        for (0..volume.sectors_per_cluster) |i| {
-            var sector: [SECTOR_SIZE]u8 = undefined;
-            if (!readSector(clusterToSector(cluster) + i, &sector)) return error.VerifyReadFailed;
-            const n = @min(left, sector.len);
-            hash.update(sector[0..n]);
-            left -= n;
-            if (left == 0) break;
+    const cluster_bytes = @as(usize, volume.sectors_per_cluster) * SECTOR_SIZE;
+    const count = (bytes.len + cluster_bytes - 1) / cluster_bytes;
+    const limit = volume.cluster_count + 2;
+    if (first < 2 or first >= limit or count > limit - first) return error.VerifyChainFailed;
+    var fat: [SECTOR_SIZE]u8 = undefined;
+    for (0..count) |i| {
+        const cluster = first + @as(u32, @intCast(i));
+        if (i == 0 or cluster % 128 == 0) {
+            if (!readSector(volume.fat_start_sector + cluster / 128, &fat)) return error.VerifyFatFailed;
         }
-        if (left == 0 and link < 0x0ffffff8) return error.VerifyChainFailed;
-        cluster = link;
+        const link = readU32(&fat, cluster % 128 * 4) & FAT32_MASK;
+        if (if (i + 1 == count) link < 0x0ffffff8 else link != cluster + 1) return error.VerifyChainFailed;
+    }
+    const dev = volume.fat_dev orelse return error.VerifyReadFailed;
+    var offset: usize = 0;
+    while (offset < bytes.len) {
+        const n = @min(bytes.len - offset, verify_buffer.len);
+        if (!blockdev.readSectors(dev, clusterToSector(first) + offset / SECTOR_SIZE, (n + SECTOR_SIZE - 1) / SECTOR_SIZE, &verify_buffer)) return error.VerifyReadFailed;
+        hash.update(verify_buffer[0..n]);
+        offset += n;
     }
     var expected: [32]u8 = undefined;
     Sha.hash(bytes, &expected, .{});

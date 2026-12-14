@@ -253,6 +253,11 @@ export fn isr_handler(frame: *InterruptFrame) callconv(.c) void {
         }
     }
 
+    const driver = @import("../drivers/driver.zig");
+    if (int_num >= driver.first_vector and int_num < driver.first_vector + driver.slots) {
+        driver.dispatch(int_num);
+        @import("../drivers/apic.zig").sendEoi();
+    }
     if (int_num >= 32 and int_num < 48) {
         const irq: u8 = @intCast(int_num - 32);
         if (irq_handlers[irq]) |handler| {

@@ -39,13 +39,13 @@ fn readU64(buf: []const u8, off: usize) u64 {
 
 fn readPartSector(dev: *blockdev.BlockDevice, sector: u64, buf: []u8) bool {
     const p = getPartitionFromDev(dev) orelse return false;
-    if (sector >= p.sector_count) return false;
+    if (sector >= p.sector_count or buf.len % dev.sector_size != 0 or buf.len / dev.sector_size > p.sector_count - sector) return false;
     return p.parent_dev.readFn(p.parent_dev, p.start_lba + sector, buf);
 }
 
 fn writePartSector(dev: *blockdev.BlockDevice, sector: u64, buf: []const u8) bool {
     const p = getPartitionFromDev(dev) orelse return false;
-    if (sector >= p.sector_count) return false;
+    if (sector >= p.sector_count or buf.len % dev.sector_size != 0 or buf.len / dev.sector_size > p.sector_count - sector) return false;
     return p.parent_dev.writeFn(p.parent_dev, p.start_lba + sector, buf);
 }
 
@@ -110,6 +110,7 @@ fn registerPartition(parent: *blockdev.BlockDevice, start_lba: u64, count: u64, 
     p.block_dev.name[p_len] = 'p';
     @memcpy(p.block_dev.name[p_len + 1 ..][0..suffix.len], suffix);
     p.block_dev.sector_size = parent.sector_size;
+    p.block_dev.max_sectors = parent.max_sectors;
     p.block_dev.read_only = parent.read_only;
     p.block_dev.retained = false;
     p.block_dev.readFn = readPartSector;

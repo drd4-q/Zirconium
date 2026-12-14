@@ -260,8 +260,8 @@ pub fn waitSocket(c: *@import("../net/tcp.zig").Connection) void {
     }
 }
 
-// Only a read from an open descriptor can suspend in the legacy single-chain
-// virtio driver. Boot, exec (kernel CR3), log sinks and IRQs stay synchronous.
+// Only a read from an open descriptor can suspend in the single-request
+// storage drivers. Boot, exec (kernel CR3), log sinks and IRQs stay synchronous.
 pub var disk_reader: i32 = -1;
 pub fn waitPipe(stream: *const anyopaque) void {
     block(.{ .pipe = stream });
@@ -272,6 +272,12 @@ pub fn wakePipe(stream: *const anyopaque) void {
         const reason = slot orelse continue;
         if (reason == .pipe and reason.pipe == stream) wake(i);
     }
+}
+
+pub fn diskInterrupt() void {
+    if (disk_reader < 0) return;
+    const i: usize = @intCast(disk_reader);
+    if (waits[i]) |reason| if (reason == .disk) wake(i);
 }
 
 pub fn waitDisk() void {

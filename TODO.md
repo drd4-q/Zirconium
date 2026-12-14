@@ -69,7 +69,8 @@
 - [x] RAM filesystem (ramfs) with directories /dev, /tmp, /etc
 - [x] Shell commands: ls, cat, touch, mkdir, rm, write, cd, mount
 - [x] Block device abstraction (blockdev.zig)
-- [x] Virtio-blk driver (PCI discovery, MMIO, read/write sectors)
+- [x] Batch up to 64 sectors on AHCI and virtio-blk. Verify FAT16 copies and IRQ delivery with `tools/test_disk_perf.py`.
+- [x] Transitional virtio-blk over PCI I/O ports, multi-sector read/write and MSI-X
 - [x] FAT16 filesystem (auto-mounts virtio-blk at /mnt/disk)
 - [x] VFS path resolution (relative paths, CWD, makeRelPath)
 - [x] cd/ls fix for /etc, /dev, /tmp
@@ -164,7 +165,7 @@
 
 ### Driver improvements
 - [x] PS/2 mouse driver
-- [x] Virtio-blk disk driver (PCI discovery, MMIO, single virtqueue, read/write sectors, blockdev registration)
+- [x] Shared PCI probe, DMA buffers, MSI/MSI-X dispatch and bounded polling fallback for AHCI and virtio-blk
 - [x] USB host controller stack (UHCI 1.1, EHCI 2.0, xHCI 3.0) — `src/drivers/usb/`
 - [x] USB HID keyboard/mouse (Boot Protocol, composite wireless dongles)
 - [x] USB 2.4GHz Wi-Fi adapter driver (Realtek RTL8188EU/RTL8192CU, 802.11 ↔ 802.3 conversion)
@@ -192,8 +193,8 @@
 - [x] ELF and PE W^X, NX user stacks and heaps, RX signal trampoline and PE thunks
 - [x] Switch RSP at syscall waits and schedule via INT 0x82 or the LAPIC tick.
       BSP wait slots cover sleep, keyboard/COM1, child exit, TCP reads and
-      slow virtio descriptor reads. Check idle ticks in `tools/test_blocking.py`.
-- [ ] Extend disk waits to AHCI and USB and allow concurrent virtio requests.
+      AHCI and virtio descriptor reads. Check idle ticks in `tools/test_blocking.py`.
+- [ ] Extend disk waits to USB and allow concurrent virtio requests.
 - [ ] Let APs run tasks: the run queue, `current_task` and the tick bookkeeping are BSP-only, and
       `syscall_kernel_rsp` is a single global, so it is wrong the moment a second CPU takes a
       syscall.
@@ -201,8 +202,7 @@
       channel field positions (MBI offset 112) and honoured by `lfbPut`, `lfbGet` and the
       32bpp `flush()` fast path, so a UEFI GOP `RGBA8`/`BLT_ONLY` mode (R@0) no longer
       renders with red and blue swapped.
-- [ ] Write-combining MTRR for the LFB (`rdmsr 0xFE`, set `0x200`/`0x201` like GRUB's
-      `grub_vbe_enable_mtrr`) — the biggest win for GUI/redraw bandwidth on real hardware.
+- [x] Framebuffer WC via variable MTRRs on the BSP and APs when the display range and register budget permit it.
 
 ### Kernel audit findings
 - [x] Fork copies supervisor huge entries verbatim and leaves kernel reference counts unchanged.

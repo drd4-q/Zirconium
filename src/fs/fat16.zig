@@ -171,26 +171,11 @@ fn clusterToSector(cluster: u16) u64 {
 
 // Read a whole cluster into `out` (out.len must be >= spc*512).
 fn readClusterBytes(cluster: u16, out: []u8) bool {
-    const base = clusterToSector(cluster);
-    var s: u8 = 0;
-    while (s < boot_sector.sectors_per_cluster) : (s += 1) {
-        const off = s * SECTOR_SIZE;
-        if (off + SECTOR_SIZE > out.len) return false;
-        if (!readSector(base + @as(u64, s), out[off..][0..SECTOR_SIZE])) return false;
-    }
-    return true;
+    return blockdev.readSectors(fat_dev orelse return false, clusterToSector(cluster), boot_sector.sectors_per_cluster, out);
 }
 
-// Write a whole cluster back from `data`.
 fn writeClusterBytes(cluster: u16, data: []const u8) bool {
-    const base = clusterToSector(cluster);
-    var s: u8 = 0;
-    while (s < boot_sector.sectors_per_cluster) : (s += 1) {
-        const off = s * SECTOR_SIZE;
-        if (off + SECTOR_SIZE > data.len) return false;
-        if (!writeSector(base + @as(u64, s), data[off..][0..SECTOR_SIZE])) return false;
-    }
-    return true;
+    return blockdev.writeSectors(fat_dev orelse return false, clusterToSector(cluster), boot_sector.sectors_per_cluster, data);
 }
 
 fn nextCluster(cluster: u16) ?u16 {
@@ -204,25 +189,6 @@ fn nextCluster(cluster: u16) ?u16 {
     const val = @as(u16, buf[entry_offset]) | (@as(u16, buf[entry_offset + 1]) << 8);
     if (val >= 0x0002 and val < 0xFFF8) return val;
     return null;
-}
-
-fn readClusterChain(cluster: u16, out: []u8) usize {
-    var buf: [SECTOR_SIZE]u8 = undefined;
-    var current = cluster;
-    var written: usize = 0;
-
-    while (written < out.len) {
-        const sector = clusterToSector(current);
-        var s: u8 = 0;
-        while (s < boot_sector.sectors_per_cluster and written < out.len) : (s += 1) {
-            if (!readSector(sector + @as(u64, s), &buf)) break;
-            const copy_len = @min(out.len - written, SECTOR_SIZE);
-            @memcpy(out[written..][0..copy_len], buf[0..copy_len]);
-            written += copy_len;
-        }
-        current = nextCluster(current) orelse break;
-    }
-    return written;
 }
 
 fn readDirEntries(cluster: u16, entries: []Fat16DirEntry) usize {
@@ -741,12 +707,8 @@ fn fat16Read(fs: *vfs.FileSystem, handle: *vfs.FileHandle, buf: []u8) usize {
         return 0;
     }
 
-    // Read exactly ONE cluster: readClusterChain follows the FAT chain for as
-    // long as `out` lasts, so handing it the full scratch buffer would consume
-    // several clusters while our cache only advances one hop.
-    const one_cluster = cluster_buf[0..@intCast(cluster_size)];
-    const got = readClusterChain(current, one_cluster);
-    if (got == 0) return 0;
+    const got: usize = @intCast(cluster_size);
+    if (got > cluster_buf.len or !readClusterBytes(current, cluster_buf[0..got])) return 0;
     const start_in_cluster: usize = @intCast(handle.offset - offset);
     if (start_in_cluster >= got) {
         fi.cur_valid = false;
@@ -1162,12 +1124,12 @@ pub fn format(dev: *blockdev.BlockDevice) error{ Mounted, ReadOnly, UnsupportedG
 
     var zeros: [SECTOR_SIZE]u8 = @splat(0);
     const fat_sectors = reserved + @as(u64, fat_size) * nfats;
-    var s: u64 = reserved;
-    while (s < fat_sectors + root_dir_sectors) : (s += 1) {
-        const first_fat_sector = s < fat_sectors and (s - reserved) % fat_size == 0;
-        zeros[0..4].* = if (first_fat_sector) .{ 0xF8, 0xFF, 0xFF, 0xFF } else @splat(0);
-        if (!blockdev.writeSectors(dev, s, 1, &zeros)) return error.WriteFailed;
+    zeros[0..4].* = .{ 0xF8, 0xFF, 0xFF, 0xFF };
+    for (0..nfats) |i| {
+        const start = reserved + i * fat_size;
+        if (!blockdev.writeSectors(dev, start, 1, &zeros) or !blockdev.writeZeros(dev, start + 1, fat_size - 1)) return error.WriteFailed;
     }
+    if (!blockdev.writeZeros(dev, fat_sectors, root_dir_sectors)) return error.WriteFailed;
     @memcpy(zeros[0..11], format_label);
     zeros[11] = 0x08; // Root directory volume-label entry.
     if (!blockdev.writeSectors(dev, fat_sectors, 1, &zeros)) return error.WriteFailed;

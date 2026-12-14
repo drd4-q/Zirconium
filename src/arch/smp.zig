@@ -56,10 +56,10 @@ fn rdmsr(msr: u32) u64 {
     var low: u32 = 0;
     var high: u32 = 0;
     asm volatile ("rdmsr"
-        : [low] "={eax}" (low), [high] "={edx}" (high)
-        : [msr] "{ecx}" (msr)
-        : .{ .memory = true }
-    );
+        : [low] "={eax}" (low),
+          [high] "={edx}" (high),
+        : [msr] "{ecx}" (msr),
+        : .{ .memory = true });
     return (@as(u64, high) << 32) | low;
 }
 
@@ -173,8 +173,14 @@ fn waitCpuOnline(expected: u32) bool {
 }
 
 pub export fn ap_entry(cpu_index: u64) callconv(.c) noreturn {
+    if (!@import("mtrr.zig").apply()) {
+        while (true) asm volatile ("cli; hlt");
+    }
     // Load per-CPU Task Register for this AP core
-    asm volatile ("ltr %[sel]" : : [sel] "r" (@as(u16, gdt.TSS_SEL)));
+    asm volatile ("ltr %[sel]"
+        :
+        : [sel] "r" (@as(u16, gdt.TSS_SEL)),
+    );
 
     while (!tryLock()) {
         asm volatile ("pause" ::: .{ .memory = true });

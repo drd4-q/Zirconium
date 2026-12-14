@@ -57,7 +57,9 @@ _start:
     # Both tasks now sleep. The timer must switch from the parent's
     # kernel continuation back to the child when its deadline arrives.
     movq $0,(%rsp)
-    movq $500000000,8(%rsp)
+    # Budget 65 guest ticks for the 55-idle-tick assertion. Host-side
+    # input delay does not guarantee any particular number of guest ticks.
+    movq $650000000,8(%rsp)
     mov $35,%eax
     mov %rsp,%rdi
     xor %esi,%esi

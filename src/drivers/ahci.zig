@@ -85,7 +85,23 @@ var cmd_headers: [MAX_AHCI_PORTS][32]HbaCmdHeader align(1024) = undefined;
 var received_fis: [MAX_AHCI_PORTS][256]u8 align(256) = undefined;
 var cmd_tables: [MAX_AHCI_PORTS]HbaCmdTable align(128) = undefined;
 
-var dma_buffers: [MAX_AHCI_PORTS][512]u8 align(4096) = undefined;
+const driver = @import("driver.zig");
+var dma_buffers: [MAX_AHCI_PORTS]driver.Dma = undefined;
+var completion: driver.Completion = .{};
+var errors: [32]u32 = @splat(0);
+
+fn onInterrupt(_: *anyopaque) void {
+    const ports = readReg(HOST_IRQ_STAT);
+    for (0..32) |i| {
+        if (ports & (@as(u32, 1) << @intCast(i)) == 0) continue;
+        const n: u32 = @intCast(i);
+        const status = portRead(n, PORT_IS);
+        if (status & (1 << 30) != 0) @atomicStore(u32, &errors[i], 1, .release);
+        portWrite(n, PORT_IS, status);
+    }
+    writeReg(HOST_IRQ_STAT, ports);
+    completion.notify();
+}
 var slot_count: usize = 0;
 var failed: [MAX_AHCI_PORTS]bool = @splat(false);
 const tsc = @import("../arch/tsc.zig");
@@ -168,22 +184,16 @@ fn startPort(port_no: u32) bool {
 }
 
 pub fn init() bool {
-    pci.scan();
-    var ahci_dev: ?*pci.PciDevice = null;
-    var i: usize = 0;
-    while (i < pci.device_count) : (i += 1) {
-        const d = &pci.devices[i];
-        if (d.class == 0x01 and d.subclass == 0x06) {
-            ahci_dev = d;
-            break;
-        }
-    }
+    driver.probe(matches, attach);
+    if (abar == 0) port.serialWrite("[AHCI] No AHCI controller found\n");
+    return drive_count > 0;
+}
 
-    const dev = ahci_dev orelse {
-        port.serialWrite("[AHCI] No AHCI controller found\n");
-        return false;
-    };
+fn matches(d: *const pci.PciDevice) bool {
+    return d.class == 1 and d.subclass == 6 and abar == 0;
+}
 
+fn attach(dev: *const pci.PciDevice) void {
     port.serialWrite("[AHCI] Found SATA AHCI controller on PCI ");
     port.serialWriteDec(dev.bus);
     port.serialWrite(":");
@@ -198,7 +208,7 @@ pub fn init() bool {
     const bar5_lo = pci.readBar(dev.bus, dev.dev, dev.func, 5);
     if (bar5_lo == 0 or bar5_lo == 0xFFFFFFFF or (bar5_lo & 1) != 0) {
         port.serialWrite("[AHCI] Error: invalid ABAR (BAR5)\n");
-        return false;
+        return;
     }
     if ((bar5_lo & 0x06) == 0x04) {
         const bar5_hi = pci.readConfig(dev.bus, dev.dev, dev.func, 0x28);
@@ -208,12 +218,12 @@ pub fn init() bool {
     }
     if (abar == 0) {
         port.serialWrite("[AHCI] Error: ABAR is 0\n");
-        return false;
+        return;
     }
     if (abar >= 0x1000000000) {
         port.serialWrite("[AHCI] Error: ABAR above identity map, skipping\n");
         abar = 0;
-        return false;
+        return;
     }
     port.serialWrite("[AHCI] ABAR base: 0x");
     port.serialWriteHex(abar);
@@ -225,11 +235,11 @@ pub fn init() bool {
     if (cap_probe == 0 or cap_probe == 0xFFFFFFFF) {
         port.serialWrite("[AHCI] Error: ABAR not responding, skipping\n");
         abar = 0;
-        return false;
+        return;
     }
 
     // Enable AHCI Mode
-    writeReg(HOST_CTL, readReg(HOST_CTL) | HOST_CTL_AHCI_EN);
+    writeReg(HOST_CTL, (readReg(HOST_CTL) | HOST_CTL_AHCI_EN) & ~@as(u32, 2));
 
     const pi = readReg(HOST_PORTS_IMPL);
     port.serialWrite("[AHCI] Implemented ports bitmap: 0x");
@@ -248,7 +258,16 @@ pub fn init() bool {
     port.serialWriteDec(drive_count);
     port.serialWrite(" SATA drive(s)\n");
 
-    return drive_count > 0;
+    if (drive_count == 0) return;
+    completion.mode = driver.interrupt(dev, .msi, &completion, onInterrupt);
+    if (completion.mode == .msi) {
+        for (drives[0..drive_count]) |d| {
+            portWrite(d.port_no, PORT_IS, 0xffffffff);
+            portWrite(d.port_no, PORT_IE, (1 << 30) | 1);
+        }
+        writeReg(HOST_IRQ_STAT, 0xffffffff);
+        writeReg(HOST_CTL, readReg(HOST_CTL) | 2);
+    }
 }
 
 fn probePort(port_no: u32) void {
@@ -314,6 +333,7 @@ fn probePort(port_no: u32) void {
     d.block_dev = .{
         .name = name,
         .readFn = readSectorWrapper,
+        .max_sectors = driver.Dma.sectors,
         .writeFn = writeSectorWrapper,
         .totalSectorsFn = totalSectorsWrapper,
         .flushFn = flushWrapper,
@@ -329,7 +349,7 @@ fn probePort(port_no: u32) void {
     drive_count += 1;
 }
 
-fn issue(port_no: u32, slot: usize, command: u8, lba: u64) bool {
+fn issue(port_no: u32, slot: usize, command: u8, lba: u64, bytes: usize) bool {
     if (failed[slot]) return false;
     const hz = @max(tsc.frequency, 1_000_000_000);
     var start = tsc.read();
@@ -353,7 +373,7 @@ fn issue(port_no: u32, slot: usize, command: u8, lba: u64) bool {
             table.cfis[byte] = @truncate(lba >> @as(u6, @intCast(i * 8)));
         }
         table.cfis[7] = 0x40;
-        table.cfis[12] = 1;
+        table.cfis[12] = @intCast(bytes / 512);
     }
 
     const header = &cmd_headers[slot][0];
@@ -362,17 +382,20 @@ fn issue(port_no: u32, slot: usize, command: u8, lba: u64) bool {
     const has_data = command != ATA_CMD_FLUSH_CACHE_EXT;
     header.prdtl = if (has_data) 1 else 0;
     if (has_data) {
-        const addr = @intFromPtr(&dma_buffers[slot]);
-        table.prdt_entry[0] = .{ .dba = @truncate(addr), .dbau = @truncate(addr >> 32), .reserved = 0, .dbc = 511 };
+        const addr = dma_buffers[slot].address();
+        table.prdt_entry[0] = .{ .dba = @truncate(addr), .dbau = @truncate(addr >> 32), .reserved = 0, .dbc = @intCast(bytes - 1) };
     }
 
+    @atomicStore(u32, &errors[port_no], 0, .release);
     portWrite(port_no, PORT_IS, 0xffffffff);
     asm volatile ("sfence" ::: .{ .memory = true });
     portWrite(port_no, PORT_CI, 1);
     start = tsc.read();
     const budget = if (has_data) hz else hz * 5;
-    while (portRead(port_no, PORT_CI) & 1 != 0) {
-        if (portRead(port_no, PORT_IS) & (1 << 30) != 0) {
+    while (true) {
+        const prior = completion.snapshot();
+        if (portRead(port_no, PORT_CI) & 1 == 0) break;
+        if (@atomicLoad(u32, &errors[port_no], .acquire) != 0 or portRead(port_no, PORT_IS) & (1 << 30) != 0) {
             // The controller can keep PxCI set on an error. Do not reuse DMA buffers.
             failed[slot] = true;
             return false;
@@ -381,12 +404,14 @@ fn issue(port_no: u32, slot: usize, command: u8, lba: u64) bool {
             serialTimeout(slot);
             return false;
         }
-        asm volatile ("pause");
+        completion.wait(prior);
     }
     asm volatile ("lfence" ::: .{ .memory = true });
-    return portRead(port_no, PORT_IS) & (1 << 30) == 0 and
+    const ok = @atomicLoad(u32, &errors[port_no], .acquire) == 0 and portRead(port_no, PORT_IS) & (1 << 30) == 0 and
         portRead(port_no, PORT_TFD) & (ATA_DEV_ERR | ATA_DEV_FAULT) == 0 and
-        (!has_data or @as(*volatile u32, &header.prdbc).* == 512);
+        (!has_data or @as(*volatile u32, &header.prdbc).* == bytes);
+    if (ok) completion.report(command == ATA_CMD_WRITE_DMA_EXT, bytes);
+    return ok;
 }
 
 fn serialTimeout(slot: usize) void {
@@ -395,8 +420,8 @@ fn serialTimeout(slot: usize) void {
 }
 
 fn identifyDrive(port_no: u32, slot_idx: usize) u64 {
-    if (!issue(port_no, slot_idx, ATA_CMD_IDENTIFY, 0)) return 0;
-    return @import("std").mem.readInt(u64, dma_buffers[slot_idx][200..208], .little);
+    if (!issue(port_no, slot_idx, ATA_CMD_IDENTIFY, 0, 512)) return 0;
+    return @import("std").mem.readInt(u64, dma_buffers[slot_idx].bytes[200..208], .little);
 }
 
 fn getDriveFromDev(dev: *blockdev.BlockDevice) ?*AhciDrive {
@@ -409,17 +434,17 @@ fn getDriveFromDev(dev: *blockdev.BlockDevice) ?*AhciDrive {
 
 fn readSectorWrapper(dev: *blockdev.BlockDevice, sector: u64, buf: []u8) bool {
     const d = getDriveFromDev(dev) orelse return false;
-    if (buf.len != 512 or sector >= d.sector_count) return false;
-    if (!issue(d.port_no, d.slot_idx, ATA_CMD_READ_DMA_EXT, sector)) return false;
-    @memcpy(buf, &dma_buffers[d.slot_idx]);
+    if (!driver.Dma.valid(buf.len, sector, d.sector_count)) return false;
+    if (!issue(d.port_no, d.slot_idx, ATA_CMD_READ_DMA_EXT, sector, buf.len)) return false;
+    @memcpy(buf, dma_buffers[d.slot_idx].bytes[0..buf.len]);
     return true;
 }
 
 fn writeSectorWrapper(dev: *blockdev.BlockDevice, sector: u64, buf: []const u8) bool {
     const d = getDriveFromDev(dev) orelse return false;
-    if (buf.len != 512 or sector >= d.sector_count or failed[d.slot_idx]) return false;
-    @memcpy(&dma_buffers[d.slot_idx], buf);
-    return issue(d.port_no, d.slot_idx, ATA_CMD_WRITE_DMA_EXT, sector);
+    if (!driver.Dma.valid(buf.len, sector, d.sector_count) or failed[d.slot_idx]) return false;
+    @memcpy(dma_buffers[d.slot_idx].bytes[0..buf.len], buf);
+    return issue(d.port_no, d.slot_idx, ATA_CMD_WRITE_DMA_EXT, sector, buf.len);
 }
 
 fn totalSectorsWrapper(dev: *blockdev.BlockDevice) u64 {
@@ -427,8 +452,7 @@ fn totalSectorsWrapper(dev: *blockdev.BlockDevice) u64 {
     return d.sector_count;
 }
 
-
 fn flushWrapper(dev: *blockdev.BlockDevice) bool {
     const d = getDriveFromDev(dev) orelse return false;
-    return issue(d.port_no, d.slot_idx, ATA_CMD_FLUSH_CACHE_EXT, 0);
+    return issue(d.port_no, d.slot_idx, ATA_CMD_FLUSH_CACHE_EXT, 0, 0);
 }

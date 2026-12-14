@@ -18,6 +18,15 @@ const IdtPtr = packed struct {
 };
 
 extern fn load_idt(ptr: u64) void;
+extern fn isr80() callconv(.naked) void;
+extern fn isr81() callconv(.naked) void;
+extern fn isr82() callconv(.naked) void;
+extern fn isr83() callconv(.naked) void;
+extern fn isr84() callconv(.naked) void;
+extern fn isr85() callconv(.naked) void;
+extern fn isr86() callconv(.naked) void;
+extern fn isr87() callconv(.naked) void;
+extern fn isr88() callconv(.naked) void;
 extern fn isr130() callconv(.naked) void;
 extern fn syscall_entry() callconv(.naked) void;
 extern fn win_thunk_entry() callconv(.naked) void;
@@ -197,6 +206,15 @@ pub fn init() void {
     // INT 0x80 syscall gate (DPL=3, so user code can call it)
     vga.write("  [IDT] Setting syscall gate 0x80...\n");
     serial.serialWrite("[IDT] Setting syscall gate 0x80...\n");
+    setEntry(80, @intFromPtr(&isr80));
+    setEntry(81, @intFromPtr(&isr81));
+    setEntry(82, @intFromPtr(&isr82));
+    setEntry(83, @intFromPtr(&isr83));
+    setEntry(84, @intFromPtr(&isr84));
+    setEntry(85, @intFromPtr(&isr85));
+    setEntry(86, @intFromPtr(&isr86));
+    setEntry(87, @intFromPtr(&isr87));
+    setEntry(88, @intFromPtr(&isr88));
     setEntry(0x82, @intFromPtr(&isr130)); // kernel-only scheduler yield
     setEntryDpl3(0x80, @intFromPtr(&syscall_entry));
 
