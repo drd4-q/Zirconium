@@ -9,6 +9,7 @@ pub const MAX_PARTITIONS: usize = 8;
 
 pub const Partition = struct {
     online: bool,
+    gpt_guid: ?[16]u8 = null,
     parent_dev: *blockdev.BlockDevice,
     start_lba: u64,
     sector_count: u64,
@@ -95,7 +96,7 @@ pub fn overlapsMount(dev: *blockdev.BlockDevice) bool {
     return false;
 }
 
-fn registerPartition(parent: *blockdev.BlockDevice, start_lba: u64, count: u64, part_num: usize) void {
+fn registerPartition(parent: *blockdev.BlockDevice, start_lba: u64, count: u64, part_num: usize, guid: ?[16]u8) void {
     const parent_sectors = parent.totalSectorsFn(parent);
     if (count == 0 or start_lba >= parent_sectors) return;
     if (count > parent_sectors - start_lba) return;
@@ -111,6 +112,7 @@ fn registerPartition(parent: *blockdev.BlockDevice, start_lba: u64, count: u64, 
 
     const p = &partitions[index];
     p.* = view(parent, start_lba, count) catch return;
+    p.gpt_guid = guid;
     const parent_name_len = std.mem.indexOfScalar(u8, &parent.name, 0) orelse parent.name.len;
     var suffix_buf: [3]u8 = undefined;
     const suffix = std.fmt.bufPrint(&suffix_buf, "{d}", .{part_num + 1}) catch unreachable;
@@ -207,7 +209,7 @@ fn scanMbr(dev: *blockdev.BlockDevice) void {
         const sector_count = readU32(&sector_buf, off + 12);
 
         if (part_type != 0 and sector_count > 0) {
-            registerPartition(dev, lba_start, sector_count, i);
+            registerPartition(dev, lba_start, sector_count, i, null);
         }
     }
 }
@@ -227,6 +229,23 @@ fn scanGpt(dev: *blockdev.BlockDevice) void {
     const entry_size = readU32(&sector_buf, 84);
     if (entry_size < 128 or entry_size > 512 or 512 % entry_size != 0) return;
 
+    // Register our dedicated ESP first even if its slot is beyond the
+    // discovery limit. The normal pass de-duplicates an identical extent.
+    const boot_id = @import("fat32.zig").bootSystemId();
+    if (boot_id) |id| {
+        if (entry_size == 128 and entry_lba == 2) {
+            for (0..num_entries) |i| {
+                if (i % 4 == 0 and !dev.readFn(dev, entry_lba + i / 4, &sector_buf)) return;
+                const off = (i % 4) * 128;
+                const guid = sector_buf[off + 16 ..][0..16].*;
+                if (!std.mem.eql(u8, &std.fmt.bytesToHex(guid, .lower), &id) or !std.mem.eql(u8, sector_buf[off..][0..16], &esp_type_guid)) continue;
+                const start = readU64(&sector_buf, off + 32);
+                const last = readU64(&sector_buf, off + 40);
+                if (start > 0 and last >= start and last < blockdev.totalSectors(dev)) registerPartition(dev, start, last - start + 1, i, guid);
+                break;
+            }
+        }
+    }
     var cur_entry: usize = 0;
     var cur_sector = entry_lba;
 
@@ -246,7 +265,7 @@ fn scanGpt(dev: *blockdev.BlockDevice) void {
 
             if (guid_sum > 0 and start_lba > 0 and end_lba >= start_lba and end_lba < blockdev.totalSectors(dev)) {
                 const count = end_lba - start_lba + 1;
-                registerPartition(dev, start_lba, count, cur_entry);
+                registerPartition(dev, start_lba, count, cur_entry, sector_buf[off + 16 ..][0..16].*);
             }
             cur_entry += 1;
         }
@@ -258,11 +277,8 @@ const gpt_entry_count = 128;
 const gpt_entry_size = 128;
 const gpt_table_sectors = gpt_entry_count * gpt_entry_size / blockdev.SECTOR_SIZE;
 const gpt_header_size = 92;
-const esp_start_lba = (1024 * 1024) / blockdev.SECTOR_SIZE;
-pub const esp_type_guid = [16]u8{
-    0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11,
-    0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b,
-};
+const esp_start_lba = @import("partition_plan.zig").esp_start_lba;
+pub const esp_type_guid = @import("partition_plan.zig").esp_type_guid;
 
 const GptCheckError = error{ NotDisk, Mounted, ReadOnly, UnsupportedGeometry, NoPartitionSlot };
 

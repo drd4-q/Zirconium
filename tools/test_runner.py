@@ -6,6 +6,7 @@ and validates kernel boot, APIC timer, COW, ring 3 user space, and Socket API.
 """
 
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -30,7 +31,6 @@ def find_qemu():
     for cand in candidates:
         if os.path.exists(cand):
             return cand
-        import shutil
         if shutil.which(cand):
             return cand
     return "qemu-system-x86_64"
@@ -171,8 +171,14 @@ def test_uefi_install(repo_root):
         run_command([sys.executable, "tools/test_partition_gui.py", "--iso", iso], repo_root)
         if not code:
             return
-        run_command([sys.executable, "tools/test_install.py", "--iso", iso,
-                     "--ovmf-code", str(code), "--ovmf-vars", str(variables)], repo_root)
+        install = [sys.executable, "tools/test_install.py", "--iso", iso,
+                   "--ovmf-code", str(code), "--ovmf-vars", str(variables)]
+        run_command(install, repo_root)
+        run_command(install + ["--gui"], repo_root)
+        if shutil.which("grub-mkstandalone") and shutil.which("mcopy"):
+            run_command(install + ["--alongside"], repo_root)
+        else:
+            print("[SKIP] alongside requires grub-mkstandalone and mcopy")
 
 
 def main():

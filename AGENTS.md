@@ -260,8 +260,39 @@ ring-3 images at 48 MiB.
 
 ## Installed systems
 
+- Use `install` from the local framebuffer shell (600x460 or larger)
+  or F8 then I on the desktop to open the UEFI wizard. Press P or click Partition to choose
+  an unmounted GPT Basic Data partition with no attributes, a MiB-aligned
+  start and only zero bytes (64 MiB recommended). Confirm the partition
+  name. The installer checks the entire range before changing its GPT type
+  to ESP. It leaves all other partitions and firmware boot order alone.
+  Use UEFI Boot from File on that ESP at /EFI/ZIRCONIUM/BOOTX64.EFI or
+  import /EFI/ZIRCONIUM/grub.cfg in GRUB. Erase disk replaces the whole GPT.
+  COM1 retains the usage hint for bare `install`. An explicit
+  `install <disk>` still uses the CLI and requires an exact `yes`.
+- `src/programs/install.zig` owns the shared Session, file list and
+  capacity checks. Keep Session objects in stable static storage. The
+  plan references its snapshot and the file list references the menu.
+  Whole-disk installs replay fresh GPT + install_esp. Partition installs
+  replay dedicated_esp alone via partition_apply.zig.
+  Only that whole-disk operation extends to the final usable LBA. Normal FAT editor partitions use basic data.
+  GUI progress callbacks draw synchronously without polling the VFS.
+- `zparted` or F8 then Z opens the editor. It reads both GPTs directly
+  and locks conflicting copies until explicit recovery. Test with
+  `python3 tools/test_partitions.py` and
+  `python3 tools/test_partition_gui.py --iso kernel.iso`. Use temporary
+  images only. The GUI harness needs a local QMP socket, sgdisk and
+  dosfstools. The live USB fixture also uses mcopy.
+- Add `--gui` to the OVMF test_install.py invocation to test graphical
+  installation separately on VirtIO. The test checks cancellation, GPT,
+  FAT32, SHA-256 progress and boot without the ISO. Pass `--capture DIR`
+  to keep PPM screenshots. The gate runs this test when OVMF is configured.
+  Use --alongside with grub-mkstandalone and mcopy to exercise a foreign
+  ESP, refusal on nonzero data, sibling hashes and GRUB chainloading.
+
 - A fresh `install` prefixes the menu with `# zirconium-esp <id> A`. The ID
-  is the hex encoding of the GPT disk GUID bytes in on-disk order. The
+  is the hex encoding of the GPT disk GUID for whole-disk installs or
+  the partition GUID for dedicated installs, in on-disk order. The
   loader supplies that menu as a module. FAT32 selects the matching GPT
   partition ahead of ZLOG. A live ISO has no such prefix and never runs
   settings or autostart from an attached disk. Older unmarked installations

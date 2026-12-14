@@ -266,9 +266,9 @@ fn stageStorage() void {
     const klog = @import("../system/kernel_log.zig");
     const fat32 = @import("../fs/fat32.zig");
     if (fat32.isMounted()) {
-        _ = klog.init(fat32.mountPoint());
+        _ = klog.init(if (fat32.allowAutomaticLog()) fat32.mountPoint() else "");
     } else if (@import("../fs/vfs.zig").isMountedAt("/mnt/disk")) {
-        _ = klog.init("/mnt/disk");
+        _ = klog.init(if (@import("../fs/fat16.zig").allowAutomaticLog()) "/mnt/disk" else "");
     } else {
         _ = klog.init("");
     }

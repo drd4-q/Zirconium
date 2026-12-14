@@ -7,6 +7,7 @@ const kb = @import("../drivers/keyboard.zig");
 const timer = @import("../drivers/timer.zig");
 const pmm = root.pmm;
 const tty_mod = @import("tty.zig");
+const installer = @import("gui_install.zig");
 const editor = @import("gui_partitions.zig");
 const browser_view = @import("gui_browser.zig");
 
@@ -27,6 +28,7 @@ const ContentType = enum(u8) {
     launcher,
     dillo,
     partitions,
+    install,
 };
 
 const Window = struct {
@@ -64,8 +66,11 @@ fn activeWorkspace() *Workspace {
 
 const MENU_ITEM_H: i32 = 24;
 const MENU_W: i32 = 232;
-const menu_items = [_]struct { key: u8, label: []const u8, content: ContentType }{
+const MenuItem = struct { key: u8, label: []const u8, content: ContentType };
+const install_item = if (@import("config").features.fat32) [_]MenuItem{.{ .key = 'i', .label = "I  Install Zirconium", .content = .install }} else [_]MenuItem{};
+const menu_items = [_]MenuItem{
     .{ .key = 't', .label = "T  Terminal", .content = .terminal },
+} ++ install_item ++ [_]MenuItem{
     .{ .key = 'z', .label = "Z  ZParted", .content = .partitions },
     .{ .key = 'b', .label = "B  Web browser", .content = .dillo },
     .{ .key = 'n', .label = "N  Notes", .content = .notepad },
@@ -96,7 +101,8 @@ fn createWindow(content: ContentType, title: []const u8, tty_id: u8) void {
     for (&windows, 0..) |*win, i| {
         if (win.open) continue;
         win.* = .{ .open = true, .workspace = workspace, .content = content, .title = title, .tty_id = tty_id };
-        activeWorkspace().zoom = content == .partitions;
+        activeWorkspace().zoom = content == .partitions or content == .install;
+        if (content == .install) installer.open();
         if (content == .partitions) editor.open();
         focusPane(i);
         return;
@@ -123,12 +129,17 @@ fn openOrCreateWindow(content: ContentType) void {
         if (win.open and win.content == content) {
             switchWorkspace(win.workspace);
             focusPane(i);
+            if (content == .install) {
+                installer.open();
+                activeWorkspace().zoom = true;
+            }
             return;
         }
     }
 
     createWindow(content, switch (content) {
         .terminal => unreachable,
+        .install => "Install Zirconium",
         .partitions => "ZParted / Partition Editor",
         .dillo => "Web browser",
         .calculator => "Calculator",
@@ -385,6 +396,7 @@ fn drawWindowBody(win: *Window) void {
     var line_y = body_y + 6;
 
     switch (win.content) {
+        .install => installer.draw(editorBounds(win)),
         .partitions => editor.draw(editorBounds(win)),
         .dillo => browser_view.draw(browserBounds(win)),
         .clock => {
@@ -687,6 +699,10 @@ fn handlePaneKey(fwin: *Window, k: u8) void {
         if (cur_tty.handleKey(k)) {
             if (k == '\n' or k == '\r') redrawAll() else redrawWindowOnly(fwin);
         }
+    } else if (fwin.content == .install) {
+        restoreCursor();
+        installer.key(editorBounds(fwin), k);
+        redrawWindowOnly(fwin);
     } else if (fwin.content == .partitions) {
         if (fwin.w < 574 or fwin.h < 405) return;
         editor.key(k);
@@ -718,6 +734,7 @@ fn handlePaneKey(fwin: *Window, k: u8) void {
 }
 
 fn clickPane(w: *Window, px: i32, py: i32) void {
+    if (w.content == .install) return installer.click(editorBounds(w), px, py);
     if (w.content == .partitions) return editor.click(editorBounds(w), px, py);
     if (w.content == .dillo) {
         restoreCursor();
@@ -767,6 +784,12 @@ fn handleClick(px: i32, py: i32) void {
     status_message = null;
     if (activeWorkspace().focus) |i| {
         const w = &windows[i];
+        if (w.content == .install and installer.modal()) {
+            restoreCursor();
+            installer.click(editorBounds(w), px, py);
+            redrawWindowOnly(w);
+            return;
+        }
         if (w.content == .partitions and editor.inDialog()) {
             editor.click(editorBounds(w), px, py);
             redrawWindowOnly(w);
@@ -824,6 +847,13 @@ fn initializeWorkspace() void {
     switchWorkspace(0);
 }
 
+pub fn openInstaller(already_open: bool) void {
+    initializeWorkspace();
+    openOrCreateWindow(.install);
+    activeWorkspace().zoom = true;
+    if (!already_open) run();
+}
+
 pub fn runEditor() void {
     if (fb.active and fb.fb_width >= 320 and fb.fb_height >= 240) {
         initializeWorkspace();
@@ -868,7 +898,7 @@ pub fn run() void {
         }
         if (kb.pollKey()) |key| {
             if (!start_menu_open) if (activeWorkspace().focus) |i| {
-                if (windows[i].content == .partitions and editor.inDialog()) {
+                if ((windows[i].content == .install and (installer.modal() or (key == 27 and installer.reviewing()))) or (windows[i].content == .partitions and editor.inDialog())) {
                     handlePaneKey(&windows[i], key);
                     continue;
                 }

@@ -41,6 +41,8 @@ pub fn main(init: std.process.Init) !void {
             const t = &p.preview;
             try expect(t.parts[0].?.fs == .unknown);
             const k = t.parts[0].?.key;
+            // Fixture entries have attribute bit 48, even when unformatted.
+            try fails(error.ProtectedPartition, p.push(.{ .dedicated_esp = k }));
             try fails(error.UnknownFilesystem, p.push(.{ .format = .{ .key = k, .fs = .fat32 } }));
             try fails(error.UnknownFilesystem, p.push(.{ .label = .{ .key = k, .text = "TEST       ".* } }));
             if (t.parts[1] != null) {
@@ -54,6 +56,12 @@ pub fn main(init: std.process.Init) !void {
             try expect(try t.find(k) == 0);
         }
         try p.push(.{ .fresh = p.nextGuid() });
+        try fails(error.InvalidEsp, p.push(.{ .install_esp = key(&p, 2048, 133119) }));
+        try p.push(.{ .install_esp = key(&p, 2048, p.preview.usable.last) });
+        try p.validate();
+        try expect(p.preview.parts[0].?.fs == .fat32);
+        try expect(std.mem.eql(u8, p.preview.entries[0][0..16], &m.esp_type_guid));
+        try p.undo();
         const k = key(&p, 2048, 133119);
         try expect(!std.meta.eql(k.guid, p.preview.disk));
         try p.push(.{ .create = k });
@@ -77,6 +85,18 @@ pub fn main(init: std.process.Init) !void {
     try a.load("slot128.img");
     try s.load(a, n, 512, guard);
     try expect(s.health == .healthy and s.tables[0].parts[127] != null);
+    const slot = &s.tables[0].entries[127];
+    slot[0..16].* = m.basic_data;
+    const selected = s.tables[0].parts[127].?.key;
+    p.init(&s, seed);
+    var moved = selected;
+    moved.range.last -= 1;
+    try fails(error.StaleTarget, p.push(.{ .dedicated_esp = moved }));
+    try p.push(.{ .dedicated_esp = selected });
+    try expect(std.mem.eql(u8, p.preview.entries[127][0..16], &m.esp_type_guid));
+    try expect(std.mem.eql(u8, p.preview.entries[127][16..], slot[16..]));
+    try p.undo();
+    try expect(std.mem.eql(u8, &p.preview.entries[127], slot));
     try a.load("many.img");
     try s.load(a, n, 512, guard);
     try expect(s.health == .healthy);

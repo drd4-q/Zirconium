@@ -1247,6 +1247,11 @@ pub fn init() void {
     serial.serialWrite("[FAT16] No FAT16 filesystem found on any block device\n");
 }
 
+pub fn allowAutomaticLog() bool {
+    const part = @import("partition.zig").getPartitionFromDev(fat_dev orelse return false) orelse return true;
+    return part.gpt_guid == null;
+}
+
 pub fn isMounted() bool {
     return fs_mounted;
 }

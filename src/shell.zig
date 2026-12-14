@@ -705,7 +705,19 @@ fn runUpdate(args: []const u8) void {
     if (config.features.fat32) @import("programs/update.zig").run(args, confirmDiskWrite);
 }
 
+var serial_line = false;
 fn runInstall(args: []const u8) void {
+    const in_gui = vga.gfx_mod.terminal != null;
+    if (config.features.fat32 and config.features.gui and std.mem.trim(u8, args, " \t").len == 0 and
+        (in_gui or !serial_line) and vga_fb.active and vga_fb.fb_width >= 600 and vga_fb.fb_height >= 460)
+    {
+        gui.mod.openInstaller(in_gui);
+        if (!in_gui) {
+            vga.clear();
+            printBanner();
+        }
+        return;
+    }
     if (config.features.fat32) @import("programs/install.zig").run(args, confirmDiskWrite);
 }
 
@@ -1607,11 +1619,13 @@ fn readLineEnhanced(buf: []u8, max_len: usize) usize {
         root.scheduler.pollDeferred();
         // Keyboard first, serial console second: the latter lets tests and
         // remote users drive the shell through QEMU -serial stdio.
-        const ch = kb.pollKey() orelse serialPollKey() orelse {
+        const keyboard_char = kb.pollKey();
+        const ch = keyboard_char orelse serialPollKey() orelse {
             asm volatile ("hlt");
             continue;
         };
         if (ch == '\n' or ch == '\r') {
+            serial_line = keyboard_char == null;
             vga.putChar('\n');
             return pos;
         } else if (ch == 0x08) {

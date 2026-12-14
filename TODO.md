@@ -107,10 +107,17 @@
       Boot protection uses the installed disk ID and a Limine config match
       for create_usb.sh media. The kernel logger can independently write
       KERNEL.LOG to auto-mounted FAT32 at boot. Use ZLOG for a separate sink.
-- [ ] Stage 17. Share the planner and existing installer logic with graphical
-      install. Preview layout, show progress and SHA-256 verification. Preserve
-      foreign ESP contents for side-by-side installs. Make the tested GUI the
-      interactive default and retain serial install <disk>.
+- [x] Stage 17. Graphical whole-disk UEFI installation using the same
+      Session and partition executor as the CLI. Local `install` opens
+      the wizard on a graphical console. Use F8 then I on the desktop.
+      Review the old and new layouts and type the disk name to confirm.
+      The serial command `install <disk>` keeps its exact `yes` prompt.
+      Check progress, SHA-256 readback and first boot with
+      `tools/test_install.py --gui` and matching OVMF firmware.
+- [x] Side-by-side UEFI install on an empty GPT Basic Data partition.
+      Select Partition in the GUI. A dedicated ESP contains the loader and
+      optional GRUB entry. Existing ESPs and boot order stay untouched.
+      Test via tools/test_install.py --alongside with OVMF.
 
 ### Networking
 - [x] DNS resolver (UDP to 10.0.2.3)

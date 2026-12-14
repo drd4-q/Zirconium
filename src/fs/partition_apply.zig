@@ -183,15 +183,28 @@ fn pmbr(d: *Device, reset: bool) !void {
     try write(d, 0, &data);
 }
 
+var blank_buffer: [64 * 512]u8 align(16) = undefined;
+fn requireBlank(d: *Device, range: m.Range) !void {
+    var pos = range.first;
+    while (pos <= range.last) {
+        const count: usize = @min(range.last - pos + 1, blank_buffer.len / 512);
+        const bytes = blank_buffer[0 .. count * 512];
+        if (!block.readSectors(d, pos, count, bytes)) return error.ReadFailed;
+        if (!mem.allEqual(u8, bytes, 0)) return error.PartitionNotEmpty;
+        pos += count;
+    }
+}
+
 const Job = struct { format: bool = false, label: bool = false };
 var live: m.Snapshot = undefined;
 pub const Report = struct {
     step: []const u8 = "Preflight",
     slot: usize = 0,
     started: bool = false,
+    on_format: ?*const fn () void = null,
 };
 pub noinline fn execute(name: []const u8, p: *m.Plan, report: *Report) !void {
-    report.* = .{};
+    report.* = .{ .on_format = report.on_format };
     const d = block.findByName(name) orelse return error.DiskRemoved;
     if (d.registration != p.source.registration or d.registration == 0) return error.DiskChanged;
     apply(d, p, report) catch |e| {
@@ -216,11 +229,13 @@ noinline fn apply(d: *Device, p: *m.Plan, r: *Report) !void {
     for (p.queue[0..p.len]) |op| {
         const key = switch (op) {
             .format => op.format.key,
+            .install_esp => op.install_esp,
+            .dedicated_esp => op.dedicated_esp,
             .label => op.label.key,
             else => continue,
         };
         const i = t.find(key) catch continue;
-        if (op == .format) jobs[i] = .{ .format = true } else jobs[i].label = true;
+        if (op == .format or op == .install_esp or op == .dedicated_esp) jobs[i] = .{ .format = true } else jobs[i].label = true;
     }
     for (jobs, 0..) |job, i| {
         if (!job.format and !job.label) continue;
@@ -232,6 +247,11 @@ noinline fn apply(d: *Device, p: *m.Plan, r: *Report) !void {
         if (job.format) {
             if (part.fs == .fat16) try fat16.checkFormat(&v.block_dev) else try fat32.checkFormat(&v.block_dev);
         } else try volumeLabel(&v.block_dev, part, .check);
+    }
+    if (p.queue[0] == .dedicated_esp) {
+        if (p.len != 1) return error.InvalidEsp;
+        r.step = "Check empty partition";
+        try requireBlank(d, p.queue[0].dedicated_esp.range);
     }
     r.slot = 0;
     const changed = old.health != .healthy or !sameTable(t, &old.tables[0]);
@@ -282,6 +302,7 @@ noinline fn apply(d: *Device, p: *m.Plan, r: *Report) !void {
         r.started = true;
         if (job.format) {
             r.step = "Format";
+            if (r.on_format) |notify| notify();
             if (part.fs == .fat16) try fat16.format(&v.block_dev) else try fat32.format(&v.block_dev);
         }
         if (job.label) {

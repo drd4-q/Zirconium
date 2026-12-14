@@ -7,6 +7,12 @@ pub const Guid = [16]u8;
 pub const Sector = [512]u8;
 const Entry = [128]u8;
 const zero: Guid = @splat(0);
+pub const esp_start_lba = 2048;
+pub const esp_type_guid = [16]u8{
+    0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11,
+    0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b,
+};
+
 pub const basic_data: Guid = .{ 0xa2, 0xa0, 0xd0, 0xeb, 0xe5, 0xb9, 0x33, 0x44, 0x87, 0xc0, 0x68, 0xb6, 0xb7, 0x26, 0x99, 0xc7 };
 pub const Fs = enum { unknown, empty, fat16, fat32 };
 pub const Range = struct {
@@ -161,6 +167,11 @@ pub const Snapshot = struct {
             if (!mem.eql(u8, h[0..8], "EFI PART")) continue;
             signature = true;
             s.valid[i] = try s.decode(reader, &h, i, &unsupported);
+            if (guard.boot_id) |id| {
+                for (&s.tables[i].parts) |slot| if (slot) |part| {
+                    if (std.ascii.eqlIgnoreCase(&id, &std.fmt.bytesToHex(part.key.guid, .lower))) s.locked = true;
+                };
+            }
         }
         if (unsupported or (legacy and (signature or protective))) return;
         if (!signature and !protective) {
@@ -227,6 +238,8 @@ pub const Operation = union(enum) {
     fresh: Guid,
     recover: Copy,
     create: Key,
+    install_esp: Key,
+    dedicated_esp: Key,
     delete: Key,
     format: struct { key: Key, fs: Fs },
     label: struct { key: Key, text: [11]u8 },
@@ -300,7 +313,7 @@ pub const Plan = struct {
     }
     pub fn needsConfirmation(p: *const Plan, op: Operation) bool {
         const k = switch (op) {
-            .fresh, .recover => return true,
+            .fresh, .recover, .install_esp, .dedicated_esp => return true,
             .create => return false,
             .delete => op.delete,
             .format => op.format.key,
@@ -362,22 +375,44 @@ pub const Plan = struct {
             },
             else => if (!p.ready) return error.NeedsTable,
         }
-        if (op == .create) {
-            const k = op.create;
+        if (op == .dedicated_esp) {
+            if (s.health != .healthy or p.len != 0) return error.InvalidEsp;
+            const k = op.dedicated_esp;
+            const i = try t.find(k);
+            try p.unmounted(k.range);
+            const e = &t.entries[i];
+            if (!same(e[0..16].*, basic_data) or get(u64, e, 48) != 0 or t.parts[i].?.fs != .unknown) return error.ProtectedPartition;
+            if (k.range.first % 2048 != 0) return error.Unaligned;
+            // Only the type changes. The executor must prove every sector
+            // is zero before committing this conversion.
+            e[0..16].* = esp_type_guid;
+            t.parts[i] = .{ .key = k, .fs = .fat32, .label = "NO NAME    ".* };
+            return;
+        }
+        const esp = op == .install_esp;
+        if (op == .create or esp) {
+            const k = if (esp) op.install_esp else op.create;
             const r = k.range;
             try t.check(k);
             if (p.used(k.guid)) return error.InvalidGuid;
-            if (r.first % 2048 != 0 or (r.last + 1) % 2048 != 0) return error.Unaligned;
+            // The whole-disk installer uses the last usable sector, just
+            // before the backup array. Normal editor extents stay MiB aligned.
+            if (esp) {
+                if (p.len != 1 or p.queue[0] != .fresh or r.first != esp_start_lba or r.last != t.usable.last) return error.InvalidEsp;
+            } else if (r.first % 2048 != 0 or (r.last + 1) % 2048 != 0) return error.Unaligned;
             try p.unmounted(r);
             for (t.parts[0..t.count], 0..) |slot, i| {
                 if (slot != null) continue;
                 const e = &t.entries[i];
                 e.* = @splat(0);
-                e[0..16].* = basic_data;
+                e[0..16].* = if (esp) esp_type_guid else basic_data;
+                if (esp) for ("EFI System Partition", 0..) |ch, j| {
+                    put(e, 56 + 2 * j, @as(u16, ch));
+                };
                 e[16..32].* = k.guid;
                 put(e, 32, r.first);
                 put(e, 40, r.last);
-                t.parts[i] = .{ .key = k, .fs = .empty };
+                t.parts[i] = if (esp) .{ .key = k, .fs = .fat32, .label = "NO NAME    ".* } else .{ .key = k, .fs = .empty };
                 return;
             }
             return error.TableFull;

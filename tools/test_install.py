@@ -1,11 +1,17 @@
 #!/usr/bin/env python3
 """Install from a production ISO, then boot only the resulting temporary disk."""
 import argparse
+import json
+import socket
+import struct
+import subprocess
+import time
 from pathlib import Path
 import shutil
 import tempfile
 
-from test_disk_safety import Guest, disk, drive, sha, transport
+from test_partitions import SGDISK, verify
+from test_disk_safety import PROMPT, Guest, disk, drive, sha, transport
 
 ROOT = Path(__file__).resolve().parents[1]
 SIZE = 64 * 1024 * 1024
@@ -103,14 +109,183 @@ def failure_cases(args, directory):
     print("[OK] GPT flush failure stopped installation before FAT32")
 
 
+def coexistence_disk(target, directory):
+    with target.open("wb") as f:
+        f.truncate(3 * SIZE)
+    subprocess.run([SGDISK, "-o", "-n", "1:2048:133119", "-t", "1:ef00",
+                    "-n", "2:133120:231423", "-t", "2:0700",
+                    "-n", "3:231424:362495", "-t", "3:0700", target], check=True)
+    # A foreign boot manager with an opt-in entry configured before installation.
+    cfg = directory / "foreign.cfg"
+    cfg.write_text("""serial --unit=0 --speed=115200
+terminal_output serial
+insmod part_gpt
+insmod fat
+echo FOREIGN-LOADER-OK
+set timeout=0
+search --no-floppy --file --set=root /EFI/ZIRCONIUM/grub.cfg
+source /EFI/ZIRCONIUM/grub.cfg
+""")
+    boot = directory / "EFI" / "BOOT"
+    boot.mkdir(parents=True)
+    subprocess.run(["grub-mkstandalone", "-O", "x86_64-efi", "--locales=", "--fonts=",
+                    "-o", boot / "BOOTX64.EFI", f"boot/grub/grub.cfg={cfg}"], check=True)
+    esp = directory / "foreign.img"
+    with esp.open("wb") as f:
+        f.truncate(SIZE)
+    subprocess.run(["mkfs.fat", "-F32", esp], check=True)
+    subprocess.run(["mcopy", "-s", "-i", esp, directory / "EFI", "::"], check=True)
+    with target.open("r+b") as f, esp.open("rb") as src:
+        f.seek(2048 * 512)
+        shutil.copyfileobj(src, f)
+        f.seek(231424 * 512 - 1)
+        f.write(b"X")
+
+
+def preserved(target):
+    import hashlib
+    with target.open("rb") as f:
+        pmbr = f.read(512)
+        f.seek(1024)
+        entries = f.read(128 * 128)
+        f.seek(2048 * 512)
+        return (pmbr, entries[:256], entries[272:], hashlib.sha256(f.read((231424 - 2048) * 512)).digest())
+
+
+def graphical(args, directory):
+    target = directory / "gui.img"
+    if args.alongside:
+        coexistence_disk(target, directory)
+        original = preserved(target)
+    else:
+        with target.open("wb") as f:
+            f.truncate(SIZE)
+        subprocess.run([SGDISK, "-o", "-n", "1:2048:34815", "-n", "2:34816:126975", target],
+                       check=True, stdout=subprocess.DEVNULL)
+    verify(target)
+    other = disk(directory / "other.img")
+    before = sha(target), sha(other)
+    monitor = directory / "monitor"
+    devices = transport("virtio")[1]
+    extra = ["-device", "virtio-blk-pci,drive=other",
+             "-qmp", f"unix:{monitor},server=on,wait=off"]
+    with Guest(args.iso, drive(target, "target") + drive(other, "other"),
+               devices + extra + firmware(args, directory), timeout=120) as guest, socket.socket(socket.AF_UNIX) as sock:
+        source = modules(guest.ready())
+        assert b"Usage: install <disk>" in guest.command("install")
+        sock.settimeout(10)
+        sock.connect(str(monitor))
+        stream = sock.makefile("rb")
+        assert "QMP" in json.loads(stream.readline())
+
+        def call(cmd, **kw):
+            sock.sendall(json.dumps(dict(execute=cmd, arguments=kw)).encode() + b"\n")
+            while True:
+                result = json.loads(stream.readline())
+                if "event" not in result:
+                    assert "return" in result, result
+                    return result["return"]
+
+        def keys(*names):
+            for key in names:
+                call("human-monitor-command", **{"command-line": f"sendkey {key} 35"})
+                time.sleep(.18)
+
+        def screen(label):
+            time.sleep(.4)
+            path = directory / f"{label}.ppm"
+            call("screendump", filename=str(path))
+            if args.capture:
+                args.capture.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(path, args.capture / path.name)
+            return path.read_bytes()
+
+        call("qmp_capabilities")
+        keys(*"install", "ret")
+        time.sleep(.6)
+        assert bytes.fromhex("30575b") * 100 in screen("choose")
+        if args.alongside:
+            keys("p", "ret")
+            screen("protected")
+            keys("down", "ret", "ret", *"virtio", "minus", *"blkp2", "ret")
+            screen("nonempty")
+            guest.read_until(b"PartitionNotEmpty")
+            assert (sha(target), sha(other)) == before
+            keys("ret", "p", "down", "down", "ret")
+            screen("review")
+            keys("ret", *"virtio", "minus", *"blkp3", "ret")
+            screen("writing")
+        else:
+            # Click the second disk (the first row starts at y=160).
+            for cmd in ("mouse_move 40 98", "mouse_move 0 98", "mouse_button 1", "mouse_button 0"):
+                call("human-monitor-command", **{"command-line": cmd})
+                time.sleep(.2)
+            keys("ret")
+            assert bytes.fromhex("b2a2ff") * 100 not in screen("small")
+            keys("up", "ret")
+            layout = screen("review")
+            assert bytes.fromhex("b2a2ff") * 100 in layout
+            assert bytes.fromhex("ffbf81") * 100 in layout
+            keys("ret", *"wrong", "ret")
+            assert bytes.fromhex("74dfc5") * 440 in screen("confirm")
+            keys("esc")
+            assert (sha(target), sha(other)) == before
+            keys("ret", *"virtio", "minus", *"blk", "ret")
+        output = guest.read_until(b"[INSTALL-GUI] SHA-256 verified. Installation complete.")
+        stages = [b"Write and verify GPT", b"Format EFI", b"Copy system", b"Verify installed"]
+        assert [output.index(x) for x in stages] == sorted(output.index(x) for x in stages)
+        assert bytes.fromhex("74dfc5") * 512 in screen("complete")
+        keys("esc")
+        guest.read_until(PROMPT)
+        guest.poweroff()
+    assert sha(other) == before[1]
+    verify(target)
+    with target.open("rb") as f:
+        f.seek(1024)
+        entry = f.read(128)
+        assert entry[:16].hex() == "28732ac11ff8d211ba4b00a0c93ec93b"
+        first, last = struct.unpack_from("<QQ", entry, 32)
+        if args.alongside:
+            assert preserved(target) == original
+            f.seek(1024 + 256)
+            entry = f.read(128)
+            assert entry[:16].hex() == "28732ac11ff8d211ba4b00a0c93ec93b"
+            first, last = struct.unpack_from("<QQ", entry, 32)
+        else:
+            assert first == 2048 and last == SIZE // 512 - 34
+        f.seek(first * 512)
+        esp = directory / "esp.img"
+        esp.write_bytes(f.read((last - first + 1) * 512))
+    subprocess.run(["fsck.fat", "-n", esp], check=True)
+    with Guest(None, drive(target, "target"), devices + firmware(args, directory), timeout=60) as guest:
+        log = first_boot(guest)
+        if args.alongside:
+            assert b"FOREIGN-LOADER-OK" in log
+        assert modules(log)[:2] == source[:2]
+        guest.poweroff()
+    if args.alongside:
+        assert preserved(target) == original
+        verify(target)
+        print("[OK] Dedicated ESP, nonempty refusal, unchanged siblings, GRUB -> Zirconium")
+        return
+    print("[OK] GUI install: cancel, disk selection, GPT, FAT32, SHA-256, disk-only boot")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--iso", type=Path, default=ROOT / "kernel.iso")
     parser.add_argument("--ovmf-code", type=Path, required=True)
     parser.add_argument("--ovmf-vars", type=Path, required=True)
     parser.add_argument("--profile", choices=("virtio", "ahci", "nvme", "usb", "all"), default="virtio")
+    parser.add_argument("--alongside", action="store_true")
+    parser.add_argument("--gui", action="store_true", help="exercise graphical install only")
+    parser.add_argument("--capture", type=Path)
     parser.add_argument("--errors", action="store_true", help="also test BIOS refusal and a GPT flush failure")
     args = parser.parse_args()
+    if args.gui or args.alongside:
+        with tempfile.TemporaryDirectory(prefix="zirconium-gui-install-") as tmp:
+            graphical(args, Path(tmp))
+        return
     if args.errors:
         with tempfile.TemporaryDirectory(prefix="zirconium-install-errors-") as tmp:
             failure_cases(args, Path(tmp))

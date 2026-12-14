@@ -10,24 +10,25 @@ const pmm = root.pmm;
 const slot_a = "/boot/kernel.bin";
 const slot_b = "/boot/kernel2.bin";
 
-fn entry(buf: []u8, name: []const u8, path: []const u8, mode: []const u8) !usize {
+fn entry(loader: []const u8, buf: []u8, name: []const u8, path: []const u8, mode: []const u8) !usize {
     const text = try std.fmt.bufPrint(buf, "\n/{s}\nprotocol: multiboot2\npath: boot():{s}\n" ++
         "module_path: boot():{s}\nmodule_string: kernel.bin\n" ++
-        "module_path: boot():/EFI/BOOT/BOOTX64.EFI\nmodule_string: BOOTX64.EFI\n" ++
-        "module_path: boot():/limine.conf\nmodule_string: limine.conf\n{s}\n", .{ name, path, path, mode });
+        "module_path: boot():{s}\nmodule_string: BOOTX64.EFI\n" ++
+        "module_path: boot():/limine.conf\nmodule_string: limine.conf\n{s}\n", .{ name, path, path, loader, mode });
     return text.len;
 }
 
-pub fn menu(buf: []u8, id: fat.SystemId, slot: u8, previous: bool) ![]const u8 {
+pub fn menu(buf: []u8, id: fat.SystemId, slot: u8, previous: bool, dedicated: bool) ![]const u8 {
+    const loader = install.loaderPath(dedicated);
     const current = if (slot == 'A') slot_a else slot_b;
     const old = if (slot == 'A') slot_b else slot_a;
     const header = try std.fmt.bufPrint(buf, fat.id_prefix ++ "{s} {c}\ntimeout: {d}\nserial: yes\nserial_baudrate: 115200\n", .{ id, slot, @as(u8, if (previous) 3 else 0) });
     var n = header.len;
-    n += try entry(buf[n..], "Zirconium", current, "resolution: 1024x768x32");
-    if (previous) n += try entry(buf[n..], "Zirconium previous kernel", old, "resolution: 1024x768x32");
-    n += try entry(buf[n..], "Zirconium 1920x1080", current, "resolution: 1920x1080x32");
-    n += try entry(buf[n..], "Zirconium 800x600", current, "resolution: 800x600x32");
-    n += try entry(buf[n..], "Zirconium text mode", current, "textmode: yes");
+    n += try entry(loader, buf[n..], "Zirconium", current, "resolution: 1024x768x32");
+    if (previous) n += try entry(loader, buf[n..], "Zirconium previous kernel", old, "resolution: 1024x768x32");
+    n += try entry(loader, buf[n..], "Zirconium 1920x1080", current, "resolution: 1920x1080x32");
+    n += try entry(loader, buf[n..], "Zirconium 800x600", current, "resolution: 800x600x32");
+    n += try entry(loader, buf[n..], "Zirconium text mode", current, "textmode: yes");
     return buf[0..n];
 }
 
@@ -91,7 +92,7 @@ fn apply(args: []const u8, confirm: *const fn () bool) !void {
         break :blk data;
     };
     if (!validKernel(bytes)) return error.InvalidMultibootKernel;
-    const next_menu = try menu(&buf, id, next, true);
+    const next_menu = try menu(&buf, id, next, true, fat.dedicatedSystem(id));
     vga.write("Update Zirconium at ");
     vga.write(fat.mountPoint());
     vga.write(" and keep the current kernel as previous. Type yes: ");

@@ -1000,6 +1000,17 @@ pub fn isMounted() bool {
     return fs_mounted;
 }
 
+pub fn allowAutomaticLog() bool {
+    const part = partition.getPartitionFromDev(volume.fat_dev orelse return false) orelse return true;
+    return part.gpt_guid == null or bootSystemId() != null;
+}
+
+pub fn dedicatedSystem(id: SystemId) bool {
+    const part = partition.getPartitionFromDev(volume.fat_dev orelse return false) orelse return false;
+    const guid = part.gpt_guid orelse return false;
+    return std.mem.eql(u8, &id, &std.fmt.bytesToHex(guid, .lower));
+}
+
 pub fn mountPoint() []const u8 {
     return mount_point_buf[0..mount_point_len];
 }
@@ -1148,13 +1159,14 @@ pub fn checkEspSpace(sectors: u64, files: []const EspFile) !void {
 /// Shell-only synchronous operation on a newly formatted ESP. No VFS handles
 /// or mounts are created. Restore the mounted volume before returning to the
 /// shell (including on errors). Do not service deferred VFS work in this scope.
-pub fn populateEsp(dev: *blockdev.BlockDevice, files: []const EspFile, step: *[]const u8) !void {
+pub fn populateEsp(dev: *blockdev.BlockDevice, files: []const EspFile, step: *[]const u8, on_verify: *const fn () void) !void {
     const saved = volume;
     defer volume = saved;
     volume = .{};
     step.* = "read FAT32 boot sector";
     if (!probeVolume(dev) or volume.root_cluster != 2) return error.InvalidVolume;
-    for (esp_dirs) |path| {
+    for (esp_dirs) |dir| {
+        const path = if (std.mem.eql(u8, dir, "/EFI/BOOT") and std.mem.startsWith(u8, files[0].path, "/EFI/ZIRCONIUM/")) "/EFI/ZIRCONIUM" else dir;
         step.* = path;
         if (!makeDirectory(path)) return error.CreateDirectoryFailed;
     }
@@ -1164,6 +1176,7 @@ pub fn populateEsp(dev: *blockdev.BlockDevice, files: []const EspFile, step: *[]
     }
     step.* = "flush ESP";
     if (!blockdev.flush(dev)) return error.FlushFailed;
+    on_verify();
     step.* = "reread FAT32 boot sector";
     if (!probeVolume(dev)) return error.InvalidVolume;
     for (files) |file| {
@@ -1287,6 +1300,7 @@ pub fn systemId() ?SystemId {
     var buf: [SECTOR_SIZE]u8 = undefined;
     if (!readSector(clusterToSector(first), &buf)) return null;
     const id = configId(&buf) orelse return null;
+    if (part.gpt_guid) |g| if (std.mem.eql(u8, &id, &std.fmt.bytesToHex(g, .lower))) return id;
     const guid = diskId(part.parent_dev) orelse return null;
     if (!std.mem.eql(u8, &id, &guid)) return null;
     return id;

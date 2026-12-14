@@ -332,11 +332,14 @@ fn toolbar(b: Rect, i: usize) Rect {
     const w = @divTrunc(b.w - 20, num(actions.len));
     return b.sub(10 + num(i) * w, 46, w - 3, 28);
 }
+pub fn mapExtent(bar: Rect, range: model.Range, sectors: u64) Rect {
+    const w: u128 = @intCast(bar.w);
+    const left: i32 = @intCast(w * range.first / sectors);
+    const right: i32 = @intCast(w * (range.last + 1) / sectors);
+    return bar.sub(left, 0, right - left, bar.h);
+}
 fn segment(b: Rect, r: Row) Rect {
-    const w: u128 = @intCast(b.w - 20);
-    const left: i32 = @intCast(w * r.range.first / snapshot.sectors);
-    const right: i32 = @intCast(w * (r.range.last + 1) / snapshot.sectors);
-    return b.sub(10 + left, 86, right - left, 54);
+    return mapExtent(b.sub(10, 86, b.w - 20, 54), r.range, snapshot.sectors);
 }
 fn table(b: Rect) ui.List {
     var l: ui.List = .{ .bounds = b.sub(10, 180, b.w - 20, b.h - 320), .height = 24, .first = first };
@@ -401,6 +404,7 @@ fn sizeText(buf: []u8, r: model.Range) []const u8 {
 fn describe(buf: []u8, op: model.Operation) []const u8 {
     return switch (op) {
         .fresh => "Create empty GPT",
+        .install_esp, .dedicated_esp => "Create EFI system partition",
         .recover => |c| fmt(buf, "Recover GPT from {s}", .{@tagName(c)}),
         .create, .delete => |k| fmt(buf, "{s}   LBA {d} - {d}", .{ @tagName(op), k.range.first, k.range.last }),
         .format => |f| fmt(buf, "Format {s}   LBA {d}", .{ @tagName(f.fs), f.key.range.first }),
