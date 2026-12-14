@@ -91,10 +91,12 @@
       standard GPT entries directly, check both header and array CRCs, retain
       raw entries and replay operations by GUID and LBA range. Host checks
       in tools/test_partitions.py require Zig 0.17, sgdisk and dosfstools.
-- [ ] Stage 16.2. Embed ZParted in the desktop with shared widgets, disk
+- [x] Stage 16.2. Embed ZParted in the desktop with shared widgets, disk
       chooser, proportional map with text labels and free space, table,
       pending operations, undo and clear. Test keyboard and mouse in QEMU.
       Display unsupported 4K namespaces and keep MBR read-only.
+      Launch with `zparted` or F8 then Z. Apply stays disabled until 16.3.
+      Run `python3 tools/test_partition_gui.py --iso kernel.iso` on a production ISO.
 - [ ] Stage 16.3. Connect Apply to the storage layer. Recheck boot identity,
       mounted ranges and device name confirmation. Test write/flush failures
       on temporary QEMU images, including recovery from a sole valid backup.

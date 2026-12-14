@@ -7,6 +7,7 @@ const kb = @import("../drivers/keyboard.zig");
 const timer = @import("../drivers/timer.zig");
 const pmm = root.pmm;
 const tty_mod = @import("tty.zig");
+const editor = @import("gui_partitions.zig");
 const browser_view = @import("gui_browser.zig");
 
 const TITLE_H: i32 = 24;
@@ -25,6 +26,7 @@ const ContentType = enum(u8) {
     notepad,
     launcher,
     dillo,
+    partitions,
 };
 
 const Window = struct {
@@ -64,6 +66,7 @@ const MENU_ITEM_H: i32 = 24;
 const MENU_W: i32 = 232;
 const menu_items = [_]struct { key: u8, label: []const u8, content: ContentType }{
     .{ .key = 't', .label = "T  Terminal", .content = .terminal },
+    .{ .key = 'z', .label = "Z  ZParted", .content = .partitions },
     .{ .key = 'b', .label = "B  Web browser", .content = .dillo },
     .{ .key = 'n', .label = "N  Notes", .content = .notepad },
     .{ .key = 's', .label = "S  System monitor", .content = .system },
@@ -93,7 +96,8 @@ fn createWindow(content: ContentType, title: []const u8, tty_id: u8) void {
     for (&windows, 0..) |*win, i| {
         if (win.open) continue;
         win.* = .{ .open = true, .workspace = workspace, .content = content, .title = title, .tty_id = tty_id };
-        activeWorkspace().zoom = false;
+        activeWorkspace().zoom = content == .partitions;
+        if (content == .partitions) editor.open();
         focusPane(i);
         return;
     }
@@ -125,6 +129,7 @@ fn openOrCreateWindow(content: ContentType) void {
 
     createWindow(content, switch (content) {
         .terminal => unreachable,
+        .partitions => "ZParted / Partition Editor",
         .dillo => "Web browser",
         .calculator => "Calculator",
         .notepad => "Notes",
@@ -356,6 +361,10 @@ fn drawPaneText(win: *const Window, x: u32, y: u32, value: []const u8, fr: u8, f
     fb.drawString(x, y, value[0..@min(value.len, (right - x) / 8)], fr, fg, blue, br, bg, bb);
 }
 
+fn editorBounds(w: *const Window) @import("gui_widgets.zig").Rect {
+    return .{ .x = w.x + BORDER, .y = w.y + TITLE_H, .w = w.w - 2 * BORDER, .h = w.h - TITLE_H - BORDER };
+}
+
 fn browserBounds(win: *const Window) browser_view.Bounds {
     return .{
         .x = win.x + BORDER,
@@ -376,6 +385,7 @@ fn drawWindowBody(win: *Window) void {
     var line_y = body_y + 6;
 
     switch (win.content) {
+        .partitions => editor.draw(editorBounds(win)),
         .dillo => browser_view.draw(browserBounds(win)),
         .clock => {
             var tbuf: [32]u8 = undefined;
@@ -677,6 +687,10 @@ fn handlePaneKey(fwin: *Window, k: u8) void {
         if (cur_tty.handleKey(k)) {
             if (k == '\n' or k == '\r') redrawAll() else redrawWindowOnly(fwin);
         }
+    } else if (fwin.content == .partitions) {
+        if (fwin.w < 574 or fwin.h < 405) return;
+        editor.key(k);
+        redrawWindowOnly(fwin);
     } else if (fwin.content == .dillo) {
         restoreCursor();
         _ = browser_view.handleKey(browserBounds(fwin), k);
@@ -704,7 +718,7 @@ fn handlePaneKey(fwin: *Window, k: u8) void {
 }
 
 fn clickPane(w: *Window, px: i32, py: i32) void {
-    // Body interaction for Dillo browser
+    if (w.content == .partitions) return editor.click(editorBounds(w), px, py);
     if (w.content == .dillo) {
         restoreCursor();
         browser_view.click(browserBounds(w), px, py);
@@ -751,6 +765,14 @@ fn handleShortcut(key: u8) bool {
 
 fn handleClick(px: i32, py: i32) void {
     status_message = null;
+    if (activeWorkspace().focus) |i| {
+        const w = &windows[i];
+        if (w.content == .partitions and editor.inDialog()) {
+            editor.click(editorBounds(w), px, py);
+            redrawWindowOnly(w);
+            return;
+        }
+    }
     if (py >= barY()) {
         if (px >= WORKSPACE_X and px < WORKSPACE_X + WORKSPACE_W * WORKSPACE_COUNT) {
             switchWorkspace(@intCast(@divTrunc(px - WORKSPACE_X, WORKSPACE_W)));
@@ -802,6 +824,15 @@ fn initializeWorkspace() void {
     switchWorkspace(0);
 }
 
+pub fn runEditor() void {
+    if (fb.active and fb.fb_width >= 320 and fb.fb_height >= 240) {
+        initializeWorkspace();
+        openOrCreateWindow(.partitions);
+        activeWorkspace().zoom = true;
+    }
+    run();
+}
+
 pub fn run() void {
     if (!fb.active or fb.fb_width < 320 or fb.fb_height < 240) {
         vga.write("  GUI requires a framebuffer of at least 320x240.\n");
@@ -825,6 +856,10 @@ pub fn run() void {
         if (wheel != prev_wheel) {
             if (paneAt(mouse.mx, mouse.my)) |index| {
                 const win = &windows[index];
+                if (!start_menu_open and win.content == .partitions) {
+                    editor.wheel(editorBounds(win), mouse.my, std.math.clamp(prev_wheel -% wheel, -32, 32));
+                    redrawWindowOnly(win);
+                }
                 if (!start_menu_open and win.content == .dillo and
                     browser_view.scroll(browserBounds(win), std.math.clamp(prev_wheel -% wheel, -32, 32) * 3))
                     redrawWindowOnly(win);
@@ -832,6 +867,12 @@ pub fn run() void {
             prev_wheel = wheel;
         }
         if (kb.pollKey()) |key| {
+            if (!start_menu_open) if (activeWorkspace().focus) |i| {
+                if (windows[i].content == .partitions and editor.inDialog()) {
+                    handlePaneKey(&windows[i], key);
+                    continue;
+                }
+            };
             if (key == 0x1B) {
                 if (!start_menu_open) {
                     if (activeWorkspace().focus) |index| {

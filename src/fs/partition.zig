@@ -250,7 +250,7 @@ const gpt_entry_size = 128;
 const gpt_table_sectors = gpt_entry_count * gpt_entry_size / blockdev.SECTOR_SIZE;
 const gpt_header_size = 92;
 const esp_start_lba = (1024 * 1024) / blockdev.SECTOR_SIZE;
-const esp_type_guid = [16]u8{
+pub const esp_type_guid = [16]u8{
     0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11,
     0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b,
 };

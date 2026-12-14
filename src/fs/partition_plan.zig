@@ -252,7 +252,9 @@ pub const Plan = struct {
     }
     fn reset(p: *Plan) void {
         p.ready = p.source.health == .healthy;
-        p.preview = if (p.ready) p.source.tables[0] else .{};
+        if (p.ready) {
+            @memcpy(mem.asBytes(&p.preview), mem.asBytes(&p.source.tables[0]));
+        } else p.preview = .{};
     }
     fn used(p: *const Plan, g: Guid) bool {
         if (same(g, zero) or same(g, p.preview.disk)) return true;

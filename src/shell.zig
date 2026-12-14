@@ -148,6 +148,7 @@ const command_table = [_]CmdEntry{
     .{ .name = "screen", .run = screen_prog.run },
     .{ .name = "console", .run = console_prog.run },
     .{ .name = "resolution", .run = cmdResolution },
+    .{ .name = "zparted", .run = cmdZParted, .feature = .gui },
     .{ .name = "gui", .run = cmdGui, .feature = .gui },
     .{ .name = "dhcp", .run = runDhcp, .feature = .network },
     .{ .name = "arpcache", .run = runArpcache, .feature = .network },
@@ -525,7 +526,7 @@ pub fn execute(cmd: []const u8) void {
             }
             const terminal = vga.gfx_mod.terminal;
             defer vga.gfx_mod.terminal = terminal;
-            if (terminal != null and eql(cmd_name, "gui")) {
+            if (terminal != null and (eql(cmd_name, "gui") or eql(cmd_name, "zparted"))) {
                 vga.write("GUI is already open.\n");
                 return;
             }
@@ -848,6 +849,13 @@ fn cmdDillo(args: []const u8) void {
     }
     dillo.run(args);
     if (vga.gfx_mod.terminal == null) {
+        vga.clear();
+        printBanner();
+    }
+}
+fn cmdZParted(_: []const u8) void {
+    if (config.features.gui) {
+        gui.mod.runEditor();
         vga.clear();
         printBanner();
     }

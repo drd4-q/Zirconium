@@ -217,21 +217,29 @@ fn onInterrupt(context: *anyopaque) void {
     c.completion.notify();
 }
 
+// Discovery only. Never publish a namespace with unsupported geometry as a block device.
+pub var unsupported_4k: [block.MAX_DEVICES][32]u8 = undefined;
+pub var unsupported_count: usize = 0;
+
 fn register(c: *Controller, index: usize, id: u32) void {
     if (namespace_count == namespaces.len or block.device_count == block.MAX_DEVICES or !c.identify(id, 0)) return;
     const data = &c.data.bytes;
     const sectors = std.mem.readInt(u64, data[0..8], .little);
     if (sectors == 0 or sectors > std.math.maxInt(u64) / 512) return;
+    var name: [32]u8 = @splat(0);
+    _ = std.fmt.bufPrint(&name, "nvme{d}n{d}", .{ index, id }) catch return;
     // FLBAS selects one of the LBA format descriptors at byte 128.
     // Reject extended indices, metadata and non-512-byte logical sectors.
     const format = data[26] & 15;
     const off = 128 + @as(usize, format) * 4;
     if (data[26] & 0x60 != 0 or format > data[25] or data[off + 2] != 9 or data[off] != 0 or data[off + 1] != 0) {
+        if (format <= data[25] and data[26] & 0x60 == 0 and data[off + 2] == 12 and unsupported_count < unsupported_4k.len) {
+            unsupported_4k[unsupported_count] = name;
+            unsupported_count += 1;
+        }
         serial.serialWrite("[NVME] unsupported LBA format, skipping namespace\n");
         return;
     }
-    var name: [32]u8 = @splat(0);
-    _ = std.fmt.bufPrint(&name, "nvme{d}n{d}", .{ index, id }) catch return;
     const ns = &namespaces[namespace_count];
     ns.* = .{
         .ctrl = c,

@@ -162,12 +162,15 @@ def test_uefi_install(repo_root):
                 break
         else:
             print("[SKIP] install: set OVMF_CODE and OVMF_VARS to enable UEFI tests")
-            return
+            code = variables = None
     with tempfile.TemporaryDirectory(prefix="zirconium-production-") as tmp:
         iso = str(Path(tmp) / "production.iso")
         kernel = str(Path(tmp) / "bin" / "kernel")
         run_command(["zig", "build", "-Drelease", "-Dselftest=false", "--prefix", tmp], repo_root)
         run_command([sys.executable, "tools/mkiso.py", "--kernel", kernel, "--output", iso], repo_root)
+        run_command([sys.executable, "tools/test_partition_gui.py", "--iso", iso], repo_root)
+        if not code:
+            return
         run_command([sys.executable, "tools/test_install.py", "--iso", iso,
                      "--ovmf-code", str(code), "--ovmf-vars", str(variables)], repo_root)
 
