@@ -70,6 +70,7 @@
 - [x] Shell commands: ls, cat, touch, mkdir, rm, write, cd, mount
 - [x] Block device abstraction (blockdev.zig)
 - [x] Batch up to 64 sectors on AHCI and virtio-blk. Verify FAT16 copies and IRQ delivery with `tools/test_disk_perf.py`.
+- [x] NVMe admin and I/O queue pairs, namespace discovery, PRP transfers, flush and MSI-X. Test with `tools/test_nvme.py`.
 - [x] Transitional virtio-blk over PCI I/O ports, multi-sector read/write and MSI-X
 - [x] FAT16 filesystem (auto-mounts virtio-blk at /mnt/disk)
 - [x] VFS path resolution (relative paths, CWD, makeRelPath)
@@ -77,12 +78,26 @@
 - [x] Format an explicitly selected FAT16 device or partition with `mkfs`. Check overlapping mounts and report I/O errors to the caller.
 - [x] Bind installed FAT32 `/bin`, `/home` and `/etc`. Persist hostname, network mode, viewport and autostart through the first-boot wizard and `settings`.
 - [x] Stage kernel updates with SHA-256 readback, keep the previous Limine entry and test disk-only reboots in `tools/test_persistence.py`.
-- [x] Install Zirconium with `install <disk>` on UEFI virtio, SATA/AHCI and USB disks. Verify all three files by SHA-256 and boot without the ISO in `tools/test_install.py`.
+- [x] Install Zirconium with `install <disk>` on UEFI virtio, SATA/AHCI, NVMe and USB disks. Verify all three files by SHA-256 and boot without the ISO in `tools/test_install.py`.
 - [x] Write and rescan a single-ESP GPT with `mkgpt <disk>`. Validate both copies with `sgdisk -v`.
-- [x] Flush write caches through AHCI, transitional virtio-blk and USB mass storage. Test image selection and injected I/O errors in QEMU.
+- [x] Flush write caches through AHCI, NVMe, transitional virtio-blk and USB mass storage. Test image selection and injected I/O errors in QEMU.
 - [x] `cp` file copy and `hexdump` viewer; `df` disk usage via FAT free-cluster scan
 - [ ] FAT16 long file names (LFN)
 - [x] O_APPEND at each write in ramfs, FAT16 and FAT32
+
+### Partition editor and graphical installation
+
+- [ ] Stage 16. Assess a GParted port, including gtkmm and libparted. If the
+      upstream stack cannot run on Zirconium, use the native GUI and blockdev
+      for the same workflow. Include the device chooser, proportional partition
+      map, free space, a details table and pending operations with undo, clear
+      and explicit apply. Only offer operations supported by the storage layer.
+- [ ] Stage 17. Test the editor with keyboard and mouse on temporary QEMU
+      images. Verify cancellation, mounted-volume refusal and disk identity
+      before writing. Once validated, make it the default for interactive
+      `install` on a graphical console. Keep `install <disk>` and serial
+      operation available. Show the destination and destructive changes
+      before confirmation.
 
 ### Networking
 - [x] DNS resolver (UDP to 10.0.2.3)

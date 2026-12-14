@@ -206,9 +206,7 @@ fn stageKernel() void {
 }
 
 fn stagePci() void {
-    // The bus must be enumerated before any driver looks for its device:
-    // virtio_blk/ahci/usb all resolve through pci.findDevice(), which only
-    // sees what the last scan filled in.
+    // Populate the PCI device list before display and storage probes.
     @import("../drivers/pci.zig").scan();
 
     // The display adapters.  When the bootloader did not hand us a video mode
@@ -252,6 +250,7 @@ fn stageStorage() void {
     if (config.features.ahci) {
         _ = @import("../drivers/ahci.zig").init();
     }
+    if (config.features.nvme) @import("../drivers/nvme.zig").init();
     if (config.features.usb) {
         @import("../drivers/usb.zig").init();
     }

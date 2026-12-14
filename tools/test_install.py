@@ -108,13 +108,13 @@ def main():
     parser.add_argument("--iso", type=Path, default=ROOT / "kernel.iso")
     parser.add_argument("--ovmf-code", type=Path, required=True)
     parser.add_argument("--ovmf-vars", type=Path, required=True)
-    parser.add_argument("--profile", choices=("virtio", "ahci", "usb", "all"), default="virtio")
+    parser.add_argument("--profile", choices=("virtio", "ahci", "nvme", "usb", "all"), default="virtio")
     parser.add_argument("--errors", action="store_true", help="also test BIOS refusal and a GPT flush failure")
     args = parser.parse_args()
     if args.errors:
         with tempfile.TemporaryDirectory(prefix="zirconium-install-errors-") as tmp:
             failure_cases(args, Path(tmp))
-    for profile in (("virtio", "ahci", "usb") if args.profile == "all" else (args.profile,)):
+    for profile in (("virtio", "ahci", "nvme", "usb") if args.profile == "all" else (args.profile,)):
         with tempfile.TemporaryDirectory(prefix="zirconium-install-") as tmp:
             test(args, Path(tmp), profile)
 

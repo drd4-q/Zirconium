@@ -51,6 +51,7 @@
     "lua": false,
     "fat32": true,
     "ahci": true,
+    "nvme": true,
     "usb_wifi": true,
     "kvm": false,
     "selftest": false

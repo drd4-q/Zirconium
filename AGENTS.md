@@ -132,9 +132,10 @@ multi-controller USB, and — when `disk.img` exists — one with
 | `tools/test_poweroff.py` | Checks that guest `poweroff` exits QEMU on `pc` and `q35` with BIOS and optional OVMF. Use a production ISO. |
 | `tools/test_acpi_smp.py --ovmf-code CODE.fd --ovmf-vars VARS.fd` | Boots the production ISO with four CPUs under SeaBIOS and OVMF. Checks RSDP discovery, AP startup and the shell prompt. |
 | `tools/test_persistence.py --ovmf-code CODE.fd --ovmf-vars VARS.fd [--check-menu]` | Use a production ISO and its matching kernel. Tests setup, FAT32 files, DHCP, viewport, autostart and two kernel rotations. The optional Unix monitor drives Limine 8.7's previous entry with keyboard input. |
-| `tools/test_install.py --ovmf-code CODE.fd --ovmf-vars VARS.fd --profile all --errors` | Installs from a production ISO onto temporary virtio, AHCI and USB images. Boots without the ISO, checks module hashes and exercises refusal and error paths. |
+| `tools/test_install.py --ovmf-code CODE.fd --ovmf-vars VARS.fd --profile all --errors` | Installs from a production ISO onto temporary virtio, AHCI, NVMe and USB images. Boots without the ISO, checks module hashes and exercises refusal and error paths. |
 | `tools/test_boot_modules.py` | Compares module sizes and SHA-256 from guest serial with host files. Accepts production ISOs built from the same kernel and optional OVMF firmware. |
 | `tools/test_gpt.py` | Replaces a partition table in QEMU, checks live rediscovery and verifies the image with `sgdisk -v`. Run against a production ISO. |
+| `tools/test_nvme.py` | Tests QEMU NVMe with namespace IDs 2, 4 and 7. Checks MSI-X, queue wrap, file hashes across boots, skipping unsupported formats and injected flush failure. Run with a production ISO and mtools. |
 | `tools/test_disk_perf.py` | Copies a non-aligned FAT16 file in QEMU on virtio MSI-X, AHCI MSI and virtio without vectors. Checks eight-sector DMA, interrupt counts, four CPUs and WC on standard VGA with 64 MiB VRAM. Requires a production ISO and mtools. |
 | `tools/test_disk_safety.py` | Boots `kernel.iso` with temporary disks, checks `lsblk`, confirmation and mount refusal, compares SHA-256 hashes, and injects write/cache-flush errors. The optional `--case timeout` requires QEMU blkdebug with `delay-ns` support. |
 | `tools/create_guest_disk.py` | Builds the sample guest kernels and copies them into `disk.img` under `/vms/`. |
@@ -328,7 +329,7 @@ gdt → framebuffer → system (PIC, IDT, then `probeLfbSafe()` and the DRM mode
 (MSRs enabling the `syscall` instruction) → memory (PMM, VMM, kalloc) → filesystem (VFS +
 ramfs mount + `seedfs.init()`) → kernel (`kernel_init.init()`: timer, scheduler; registers the
 embedded ring-3 user tests only with `-Dselftest=true`) → pci (`pci.scan()`) → storage
-(`virtio_blk.init()`, `ahci.init()`, `usb.zig.init()`, `partition.scanAll()`, FAT16/FAT32
+(`virtio_blk.init()`, `ahci.init()`, `nvme.init()`, `usb.zig.init()`, `partition.scanAll()`, FAT16/FAT32
 probe, `kernel_log.init()`) → network (e1000-**or**-rtl8169 probe + `net/mod.zig.init()`) →
 input (`mouse.init()`) → bluetooth → smp → **machines** (the ZVM creates the machines its
 configuration names) → **guests** (their kernels are loaded into their memory) → scheduler
@@ -351,7 +352,7 @@ does at boot. `tools/gen_config.zig` (a host tool invoked by `build.zig`) parses
 validates it, and emits a `config` module that the kernel imports as `@import("config")`.
 
 - **Features** (`features.*` → `config.features.<name>`): `usb`, `hid`, `network`, `storage`,
-  `smp`, `gui`, `lua`, `fat32`, `ahci`, `usb_wifi`, `kvm`, `selftest`. A feature that is off
+  `smp`, `gui`, `lua`, `fat32`, `ahci`, `nvme`, `usb_wifi`, `kvm`, `selftest`. A feature that is off
   removes its code: the optional subsystems are reached through a comptime-selected wrapper
   (`const gui = if (config.features.gui) struct { const mod = @import("system/gui.zig"); … }
   else struct { … };`), so the untaken branch is never analysed and the module is not linked.
@@ -402,7 +403,7 @@ that is not an error.
   `identity.zig`, `mmu.zig`, `loader.zig`, `proto.zig`, `cpu.zig` (the interpreter),
   `uart.zig` (the guest's 8250), `pci.zig` (the guest's PCI bus), `devices/zvp.zig`.
 - `src/drivers/` — keyboard (IRQ1), mouse (PS/2), input (unified input facade, see USB),
-  timer, apic, pci, e1000, rtl8169, virtio_blk, ahci, `usb.zig` (re-export shim) + `usb/`
+  timer, apic, pci, e1000, rtl8169, virtio_blk, ahci, nvme, `usb.zig` (re-export shim) + `usb/`
   (16-file stack, see below), plus `hid/` (the HID++ protocol for the 2.4GHz receivers),
   `bluetooth/` (the HCI stack), `drm/` (the display model) and `video/`
   (`pcidisplay.zig`, the FB_SIMPLE interface, and `vga_mode.zig`, the legacy VGA text mode).
@@ -507,6 +508,24 @@ multi-sector read and write log the batch size, mode and interrupt count.
 FAT16 transfers whole clusters. FAT32 groups aligned sectors within a
 cluster. Installer and update verification check each link of a newly
 written contiguous chain before hashing the data in batches.
+
+**NVMe.** The storage stage probes PCI class 01/08/02 when `features.nvme`
+is enabled. Older configs without this field default to disabled. Each
+controller owns a 16-entry admin queue pair and one I/O pair with one
+outstanding request. Admin commands poll. I/O uses MSI-X vector index 0
+when available, with bounded polling otherwise. The transfer limit is
+the smaller of MDTS and the 32 KiB bounce buffer. Transfers larger than
+two pages use a page-aligned PRP list. A fatal status, timeout or mismatched
+completion disables the controller and keeps its DMA storage reserved.
+
+The first eight active namespace IDs are considered, subject to the global
+block device limit. Only 512-byte LBAs without metadata are supported.
+Names use the controller index and namespace ID, e.g. `nvme0n1` and
+`nvme0n1p1`. Use `-drive if=none,id=disk,format=raw,file=test.img
+-device nvme,drive=disk,serial=ZIRCONIUM15` with a disposable image.
+`tools/test_disk_safety.py --case nvme` checks target selection.
+`tools/test_install.py --profile nvme --ovmf-code CODE.fd --ovmf-vars VARS.fd`
+checks UEFI installation and boot from the resulting disk alone.
 
 **Framebuffer write combining.** The PCI boot stage plans variable MTRRs
 before AP startup for a verified framebuffer matching a prefetchable
@@ -894,7 +913,7 @@ serial log, the way the other drivers in the tree do.
   refreshes the selected disk in `lsblk` after flushing both GPT copies.
   `install <disk>` requires a Multiboot 2 EFI64 system table tag. Boot the
   production ISO under UEFI. Use `lsblk` to select a whole unmounted virtio,
-  AHCI or USB disk. After an exact `yes` the command replaces the GPT, formats
+  AHCI, NVMe or USB disk. After an exact `yes` the command replaces the GPT, formats
   the ESP and writes the boot payloads, a disk-specific menu and initial system files.
   It flushes, resolves the paths
   again and hashes the files from disk. Failures stop at the reported step

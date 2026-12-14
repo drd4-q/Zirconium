@@ -98,6 +98,8 @@ def drive(path, drive_id, backend=None):
 def transport(profile):
     if profile == "virtio":
         return "virtio-blk", ["-device", "virtio-blk-pci,drive=target"]
+    if profile == "nvme":
+        return "nvme0n1", ["-device", "nvme,serial=ZIRCONIUM15,drive=target"]
     if profile == "ahci":
         return "ahci0", ["-device", "ich9-ahci,id=sata",
                          "-device", "ide-hd,drive=target,bus=sata.0"]
@@ -199,11 +201,11 @@ def request_error(iso, directory, iotype, expected, *, delay=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--iso", type=Path, default=Path("kernel.iso"))
-    parser.add_argument("--case", choices=["all", "virtio", "ahci", "usb", "mounted", "errors", "timeout"], default="all")
+    parser.add_argument("--case", choices=["all", "virtio", "ahci", "nvme", "usb", "mounted", "errors", "timeout"], default="all")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="zirconium-disks-") as path:
         directory = Path(path)
-        for profile in ("virtio", "ahci", "usb"):
+        for profile in ("virtio", "ahci", "nvme", "usb"):
             if args.case in (profile, "all"):
                 selection(args.iso, directory, profile)
         if args.case in ("mounted", "all"):

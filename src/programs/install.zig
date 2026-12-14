@@ -42,7 +42,7 @@ pub fn run(args: []const u8, confirm: *const fn () bool) void {
     const dev = blockdev.findByName(name) orelse return vga.write("install: disk not found\n");
     const esp_sectors = partition.plannedEspSectors(dev) catch |err| return fail("disk check", err);
     if (!std.mem.startsWith(u8, name, "virtio-blk") and !std.mem.startsWith(u8, name, "ahci") and
-        !std.mem.startsWith(u8, name, "usb-disk")) return vga.write("install: unsupported disk type\n");
+        !std.mem.startsWith(u8, name, "nvme") and !std.mem.startsWith(u8, name, "usb-disk")) return vga.write("install: unsupported disk type\n");
 
     const source = payload("limine.conf") catch |err| return fail("limine.conf", err);
     const header_len = fat32.id_prefix.len + 32 + 3;

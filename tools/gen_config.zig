@@ -37,6 +37,7 @@ const feature_names = [_][]const u8{
     "lua",
     "fat32",
     "ahci",
+    "nvme",
     "usb_wifi",
     "kvm",
     "selftest",
@@ -226,6 +227,11 @@ pub fn main(init: std.process.Init) !void {
 
     for (feature_names) |name| {
         const value = features_obj.get(name) orelse {
+            // Preserve the storage configuration of pre-NVMe kernels.
+            if (std.mem.eql(u8, name, "nvme")) {
+                try enabled.put(name, false);
+                continue;
+            }
             std.debug.print("gen_config: feature '{s}' is missing from the configuration\n", .{name});
             return error.MissingFeature;
         };
