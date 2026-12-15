@@ -27,7 +27,7 @@ A special thanks to the [Dillo](https://git.dillo-browser.org/dillo/tree/) proje
 - Custom TCP/IP stack over an e1000 NIC (ARP, IP, ICMP, TCP, UDP, DNS, DHCP, HTTP)
 - Zirconium Web for HTML and plain text. Open **Web browser** in `gui`, or run `dillo <URL>`. Use **Ctrl+L** to enter an address.
 - HTTPS uses TLS 1.2 and verifies the site name and certificate chain against bundled trust anchors. To trust an additional CA, place its PEM certificate in `/mnt/disk/cabundle.pem`. HTTPS uses the hardware clock and a CPU with RDRAND.
-- VFS with ramfs, FAT16 over virtio-blk disk
+- VFS with ramfs, FAT16, FAT32 and a writable ext4 system volume
 - On-disk shell with programs: networking, Lua interpreter, nano editor, and more
 - Minimal Lua interpreter with native bindings//i dont test it
 - Serial debug output + VGA framebuffer UI
@@ -61,6 +61,38 @@ zig run --dep hidpp -Mroot=tools/test_hidpp.zig -Mhidpp=src/drivers/hid/hidpp_pr
 ```
 
 Set `boot.gui` to `true` in `config/kernel.json` and rebuild to open the graphical workspace at startup. Press Esc to return to the console. The default is `false`.
+
+### Install on a GPT disk
+
+Boot the ISO in UEFI mode and run `install` locally. Back up important
+files before changing the partition table. Use **Partition** (**P**) to
+install alongside another OS. Select **Unallocated** and press **S** to
+choose the combined space in MiB. The default is 64 MiB. You can also
+select an aligned, completely zero-filled Basic Data partition.
+
+For a whole disk, skip ZParted and select **Erase & install**. If the
+live ISO mounted an idle GPT FAT32 partition, select **Unmount & review**
+to release it first. Cancelling leaves that volume unmounted until reboot.
+Review the layout and type the exact disk name to confirm. This replaces
+all partitions and bootloaders on that disk, without securely wiping
+every sector. The CLI command `install <disk>` requires an unmounted disk.
+
+ZParted **New** creates a partition without formatting or clearing its
+sectors. FAT32 formatting is a separate action. A formatted partition
+does not qualify as a zero-filled target for installation alongside another OS.
+
+The installer places the EFI loader, kernel and boot menu on a separate
+FAT32 partition (40 MiB for targets below 128 MiB, otherwise 64 MiB).
+The remainder is ext4. Installed systems expose the volume at
+`/mnt/system` and persist `/bin`, `/etc` and `/home` there. Existing
+FAT32 installations keep their layout when upgraded. For dual boot,
+choose `/EFI/ZIRCONIUM/BOOTX64.EFI` on the new EFI partition in the
+firmware file browser, or import its `/EFI/ZIRCONIUM/grub.cfg` from GRUB.
+
+The ext4 writer is experimental. It supports four extents per file,
+one block per directory and no journal. Keep backups. From the live
+ISO, `mount ext4 <device>` opens a clean ext4 data volume read-only at
+`/mnt/ext4`. Only one ext4 filesystem can be mounted at a time.
 
 ### GPU support
 

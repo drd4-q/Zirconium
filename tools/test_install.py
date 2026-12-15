@@ -35,6 +35,7 @@ def first_boot(guest, hostname="zirconium", network="static"):
     log += guest.command(hostname, b"[SETUP] Network dhcp/static [static]: ")
     log += guest.command(network)
     assert b"[SETUP] Saved" in log, log[-1600:]
+    assert b"[VFS] Mounted ext4 at /mnt/system" in log, log[-1600:]
     guest.command("console serial on")
     return log
 
@@ -78,6 +79,7 @@ def test(args, directory, profile):
         output = guest.command(f"install {name}")
         assert b"mounted filesystem" in output, output
         guest.poweroff()
+    check_root(target, directory)
     print(f"[OK] {profile}: OVMF disk-only boot to shell, matching modules, mounted disk refused")
 
 
@@ -109,12 +111,12 @@ def failure_cases(args, directory):
     print("[OK] GPT flush failure stopped installation before FAT32")
 
 
-def coexistence_disk(target, directory):
+def coexistence_disk(target, directory, free_space):
     with target.open("wb") as f:
         f.truncate(3 * SIZE)
     subprocess.run([SGDISK, "-o", "-n", "1:2048:133119", "-t", "1:ef00",
                     "-n", "2:133120:231423", "-t", "2:0700",
-                    "-n", "3:231424:362495", "-t", "3:0700", target], check=True)
+                    *([] if free_space else ["-n", "3:231424:362495", "-t", "3:0700"]), target], check=True)
     # A foreign boot manager with an opt-in entry configured before installation.
     cfg = directory / "foreign.cfg"
     cfg.write_text("""serial --unit=0 --speed=115200
@@ -140,28 +142,65 @@ source /EFI/ZIRCONIUM/grub.cfg
         shutil.copyfileobj(src, f)
         f.seek(231424 * 512 - 1)
         f.write(b"X")
+        if free_space:
+            f.write(b"stale unallocated data")
+            f.seek((231424 + (70 if free_space else 64) * 2048) * 512)
+            f.write(b"outside")
 
 
-def preserved(target):
+def preserved(target, free_space):
     import hashlib
     with target.open("rb") as f:
         pmbr = f.read(512)
         f.seek(1024)
         entries = f.read(128 * 128)
         f.seek(2048 * 512)
-        return (pmbr, entries[:256], entries[272:], hashlib.sha256(f.read((231424 - 2048) * 512)).digest())
+        siblings = hashlib.sha256(f.read((231424 - 2048) * 512)).digest()
+        f.seek((231424 + (70 if free_space else 64) * 2048) * 512)
+        # p3 retains the selected GUID, start, attributes and name. The
+        # end moves to make room for p4 inside the original range.
+        kept = b"" if free_space else entries[272:296] + entries[304:384]
+        return (pmbr, entries[:256], kept, entries[512:], siblings, f.read(7))
+
+
+def check_root(target, directory, slot=2, free_space=False):
+    with target.open("rb") as f:
+        f.seek(1024 + (slot - 2) * 128)
+        esp = f.read(128)
+        root = f.read(128)
+        assert root[:16].hex() == "af3dc60f838472478e793d69d8477de4"
+        start, end = struct.unpack_from("<QQ", root, 32)
+        assert start == struct.unpack_from("<Q", esp, 40)[0] + 1
+        assert end == (231424 + (70 if free_space else 64) * 2048 - 1 if slot == 4 else SIZE // 512 - 34)
+        f.seek(start * 512)
+        volume = directory / "system.ext4"
+        volume.write_bytes(f.read((end - start + 1) * 512))
+    with volume.open("rb") as f:
+        f.seek(1024 + 104)
+        assert f.read(16) == root[16:32]
+    subprocess.run(["e2fsck", "-fn", volume], check=True)
+    assert b"Zirconium" in subprocess.check_output(["debugfs", "-R", "cat /etc/os-release", volume])
+    return volume
 
 
 def graphical(args, directory):
     target = directory / "gui.img"
     if args.alongside:
-        coexistence_disk(target, directory)
-        original = preserved(target)
+        coexistence_disk(target, directory, args.free_space)
+        original = preserved(target, args.free_space)
     else:
         with target.open("wb") as f:
             f.truncate(SIZE)
-        subprocess.run([SGDISK, "-o", "-n", "1:2048:34815", "-n", "2:34816:126975", target],
+        subprocess.run([SGDISK, "-o", "-n", "1:2048:75775", "-n", "2:75776:126975", target],
                        check=True, stdout=subprocess.DEVNULL)
+        # Reproduce an auto-mounted GPT FAT32 partition on the erase target.
+        old = directory / "old-fat.img"
+        with old.open("wb") as f:
+            f.truncate(36 * 1024 * 1024)
+        subprocess.run(["mkfs.fat", "-F32", old], check=True)
+        with target.open("r+b") as f, old.open("rb") as src:
+            f.seek(2048 * 512)
+            shutil.copyfileobj(src, f)
     verify(target)
     other = disk(directory / "other.img")
     before = sha(target), sha(other)
@@ -211,8 +250,17 @@ def graphical(args, directory):
             screen("nonempty")
             guest.read_until(b"PartitionNotEmpty")
             assert (sha(target), sha(other)) == before
-            keys("ret", "p", "down", "down", "ret")
+            keys("ret", "p", "down", "down")
+            if args.free_space:
+                keys("s", *"999", "ret")
+                screen("oversize")
+                keys("esc", "s", *"70", "ret")
+                screen("sized")
+            keys("ret")
             screen("review")
+            if args.free_space:
+                keys("ret", "esc")
+                assert (sha(target), sha(other)) == before
             keys("ret", *"virtio", "minus", *"blkp3", "ret")
             screen("writing")
         else:
@@ -232,6 +280,8 @@ def graphical(args, directory):
             assert (sha(target), sha(other)) == before
             keys("ret", *"virtio", "minus", *"blk", "ret")
         output = guest.read_until(b"[INSTALL-GUI] SHA-256 verified. Installation complete.")
+        if not args.alongside:
+            assert b"[INSTALL-GUI] Unmounted idle FAT32 for review." in output
         stages = [b"Write and verify GPT", b"Format EFI", b"Copy system", b"Verify installed"]
         assert [output.index(x) for x in stages] == sorted(output.index(x) for x in stages)
         assert bytes.fromhex("74dfc5") * 512 in screen("complete")
@@ -246,13 +296,14 @@ def graphical(args, directory):
         assert entry[:16].hex() == "28732ac11ff8d211ba4b00a0c93ec93b"
         first, last = struct.unpack_from("<QQ", entry, 32)
         if args.alongside:
-            assert preserved(target) == original
+            assert preserved(target, args.free_space) == original
             f.seek(1024 + 256)
             entry = f.read(128)
             assert entry[:16].hex() == "28732ac11ff8d211ba4b00a0c93ec93b"
             first, last = struct.unpack_from("<QQ", entry, 32)
+            assert (first, last) == (231424, 231424 + 40 * 2048 - 1)
         else:
-            assert first == 2048 and last == SIZE // 512 - 34
+            assert first == 2048 and last == 41 * 2048 - 1
         f.seek(first * 512)
         esp = directory / "esp.img"
         esp.write_bytes(f.read((last - first + 1) * 512))
@@ -263,8 +314,9 @@ def graphical(args, directory):
             assert b"FOREIGN-LOADER-OK" in log
         assert modules(log)[:2] == source[:2]
         guest.poweroff()
+    check_root(target, directory, 4 if args.alongside else 2, args.free_space)
     if args.alongside:
-        assert preserved(target) == original
+        assert preserved(target, args.free_space) == original
         verify(target)
         print("[OK] Dedicated ESP, nonempty refusal, unchanged siblings, GRUB -> Zirconium")
         return
@@ -277,11 +329,14 @@ def main():
     parser.add_argument("--ovmf-code", type=Path, required=True)
     parser.add_argument("--ovmf-vars", type=Path, required=True)
     parser.add_argument("--profile", choices=("virtio", "ahci", "nvme", "usb", "all"), default="virtio")
+    parser.add_argument("--free-space", action="store_true", help="create a dedicated ESP in unallocated space")
     parser.add_argument("--alongside", action="store_true")
     parser.add_argument("--gui", action="store_true", help="exercise graphical install only")
     parser.add_argument("--capture", type=Path)
     parser.add_argument("--errors", action="store_true", help="also test BIOS refusal and a GPT flush failure")
     args = parser.parse_args()
+    if args.free_space:
+        args.alongside = True
     if args.gui or args.alongside:
         with tempfile.TemporaryDirectory(prefix="zirconium-gui-install-") as tmp:
             graphical(args, Path(tmp))

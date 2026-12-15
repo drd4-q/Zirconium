@@ -18,11 +18,13 @@ fn entry(loader: []const u8, buf: []u8, name: []const u8, path: []const u8, mode
     return text.len;
 }
 
-pub fn menu(buf: []u8, id: fat.SystemId, slot: u8, previous: bool, dedicated: bool) ![]const u8 {
+pub fn menu(buf: []u8, id: fat.SystemId, slot: u8, previous: bool, dedicated: bool, root_id: ?fat.SystemId) ![]const u8 {
     const loader = install.loaderPath(dedicated);
     const current = if (slot == 'A') slot_a else slot_b;
     const old = if (slot == 'A') slot_b else slot_a;
-    const header = try std.fmt.bufPrint(buf, fat.id_prefix ++ "{s} {c}\ntimeout: {d}\nserial: yes\nserial_baudrate: 115200\n", .{ id, slot, @as(u8, if (previous) 3 else 0) });
+    var tag: [64]u8 = undefined;
+    const marker = if (root_id) |rid| try std.fmt.bufPrint(&tag, fat.root_prefix ++ "{s}\n", .{rid}) else "";
+    const header = try std.fmt.bufPrint(buf, fat.id_prefix ++ "{s} {c}\n{s}timeout: {d}\nserial: yes\nserial_baudrate: 115200\n", .{ id, slot, marker, @as(u8, if (previous) 3 else 0) });
     var n = header.len;
     n += try entry(loader, buf[n..], "Zirconium", current, "resolution: 1024x768x32");
     if (previous) n += try entry(loader, buf[n..], "Zirconium previous kernel", old, "resolution: 1024x768x32");
@@ -61,12 +63,14 @@ fn apply(args: []const u8, confirm: *const fn () bool) !void {
     const id = fat.systemId() orelse return error.NoInstallation;
     var buf: [2048]u8 = undefined;
     const config = try std.fmt.bufPrint(&buf, "{s}/limine.conf", .{fat.mountPoint()});
+    var root_id: ?fat.SystemId = null;
     const slot = blk: {
         const f = vfs.open(config, .{}) orelse return error.ReadMenuFailed;
         defer vfs.close(f);
-        var prefix: [fat.id_prefix.len + 35]u8 = undefined;
+        var prefix: [128]u8 = undefined;
         if (vfs.read(f, &prefix) != prefix.len) return error.InvalidMenu;
-        break :blk prefix[prefix.len - 2];
+        root_id = fat.rootFromMenu(&prefix);
+        break :blk prefix[fat.id_prefix.len + 33];
     };
     if (slot != 'A' and slot != 'B') return error.InvalidMenu;
     const current_path = try std.fmt.bufPrint(&buf, "{s}{s}", .{ fat.mountPoint(), if (slot == 'A') slot_a else slot_b });
@@ -92,7 +96,7 @@ fn apply(args: []const u8, confirm: *const fn () bool) !void {
         break :blk data;
     };
     if (!validKernel(bytes)) return error.InvalidMultibootKernel;
-    const next_menu = try menu(&buf, id, next, true, fat.dedicatedSystem(id));
+    const next_menu = try menu(&buf, id, next, true, fat.dedicatedSystem(id), root_id);
     vga.write("Update Zirconium at ");
     vga.write(fat.mountPoint());
     vga.write(" and keep the current kernel as previous. Type yes: ");

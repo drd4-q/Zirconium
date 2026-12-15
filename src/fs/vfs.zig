@@ -422,6 +422,11 @@ pub fn unmount(mount_point: []const u8) bool {
     while (i < mount_count) : (i += 1) {
         const m = mounts[i].mount_point[0..mounts[i].mount_point_len];
         if (std.mem.eql(u8, m, mount_point)) {
+            // Compaction moves later FileSystem objects too. Never invalidate
+            // a live handle's fs pointer, even on an unrelated mount.
+            for (file_used, 0..) |used, slot| {
+                if (used and @intFromPtr(open_files[slot].fs) >= @intFromPtr(&mounts[i])) return false;
+            }
             while (i + 1 < mount_count) : (i += 1) {
                 mounts[i] = mounts[i + 1];
             }
@@ -432,7 +437,8 @@ pub fn unmount(mount_point: []const u8) bool {
     return false;
 }
 
-pub fn printMounts() void {    vga.setColor(.cyan, .black);
+pub fn printMounts() void {
+    vga.setColor(.cyan, .black);
     vga.write("\n=== Mounted Filesystems ===\n\n");
     vga.setColor(.white, .black);
 

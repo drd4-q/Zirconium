@@ -41,6 +41,26 @@ pub fn main(init: std.process.Init) !void {
             const t = &p.preview;
             try expect(t.parts[0].?.fs == .unknown);
             const k = t.parts[0].?.key;
+            try fails(error.Overlap, p.push(.{ .free_esp = key(&p, 2048, 133119) }));
+            try fails(error.InvalidEsp, p.push(.{ .free_esp = key(&p, 16384, 18431) }));
+            const free = key(&p, 16384, 147455);
+            try p.push(.{ .free_esp = free });
+            try p.validate();
+            const index = try t.find(free);
+            try expect(std.mem.eql(u8, t.entries[index][0..16], &m.esp_type_guid));
+            try expect(std.mem.eql(u8, &t.entries[0], &s.tables[0].entries[0]));
+            try fails(error.InvalidGuid, p.push(.{ .system_root = free.guid }));
+            const root_guid = p.nextGuid();
+            try p.push(.{ .system_root = root_guid });
+            try p.validate();
+            const split = free.range.first + 40 * 2048;
+            const sys = try t.find(.{ .guid = root_guid, .range = .{ .first = split, .last = free.range.last } });
+            try expect(t.parts[sys].?.fs == .ext4);
+            try expect(t.parts[index].?.key.range.last == split - 1);
+            try expect(std.mem.eql(u8, &t.entries[0], &s.tables[0].entries[0]));
+            try p.undo();
+            try expect(try t.find(free) == index);
+            try p.undo();
             // Fixture entries have attribute bit 48, even when unformatted.
             try fails(error.ProtectedPartition, p.push(.{ .dedicated_esp = k }));
             try fails(error.UnknownFilesystem, p.push(.{ .format = .{ .key = k, .fs = .fat32 } }));
@@ -82,6 +102,17 @@ pub fn main(init: std.process.Init) !void {
         p.clear();
         try expect(p.ready == (health == .healthy));
     }
+    try a.load("one.img");
+    const sb = a.data[(2048 + 2) * 512 ..][0..512];
+    std.mem.writeInt(u16, sb[56..58], 0xef53, .little);
+    std.mem.writeInt(u32, sb[96..100], 0x42, .little);
+    @memcpy(sb[120..124], "DATA");
+    try s.load(a, n, 512, guard);
+    p.init(&s, seed);
+    const ext = p.preview.parts[0].?;
+    try expect(ext.fs == .ext4 and std.mem.eql(u8, &ext.label, "DATA       "));
+    try fails(error.UnknownFilesystem, p.push(.{ .format = .{ .key = ext.key, .fs = .fat32 } }));
+    try fails(error.UnknownFilesystem, p.push(.{ .label = .{ .key = ext.key, .text = "OTHER      ".* } }));
     try a.load("slot128.img");
     try s.load(a, n, 512, guard);
     try expect(s.health == .healthy and s.tables[0].parts[127] != null);

@@ -472,10 +472,14 @@ fn runPipeline(line: []const u8) !void {
             t.fds[0] = .{ .pipe = .{ .stream = pipe, .writer = false } };
         }
         if (stage.input) |path| {
-            t.fds[0] = .{ .file = vfs.open(path, .{ .read = true }) orelse return error.OpenInput };
+            // Don't publish a file descriptor until open succeeds. The
+            // error path closes every descriptor in this partially built task.
+            const handle = vfs.open(path, .{ .read = true }) orelse return error.OpenInput;
+            t.fds[0] = .{ .file = handle };
         }
         if (stage.output) |path| {
-            t.fds[1] = .{ .file = vfs.open(path, .{ .read = false, .write = true, .create = true, .truncate = !stage.append, .append = stage.append }) orelse return error.OpenOutput };
+            const handle = vfs.open(path, .{ .read = false, .write = true, .create = true, .truncate = !stage.append, .append = stage.append }) orelse return error.OpenOutput;
+            t.fds[1] = .{ .file = handle };
         }
     }
     // runTask returns when the last runnable or parked stage has exited.
@@ -639,8 +643,21 @@ fn runUsb(args: []const u8) void {
         usb_prog.run();
     }
 }
-fn runMount(_: []const u8) void {
-    vfs.printMounts();
+fn runMount(args: []const u8) void {
+    var words = std.mem.tokenizeAny(u8, args, " \t");
+    const kind = words.next() orelse return vfs.printMounts();
+    const usage = "Usage: mount ext4 <device>  (read-only at /mnt/ext4)\n";
+    const name = words.next() orelse return vga.write(usage);
+    if (!std.mem.eql(u8, kind, "ext4") or words.next() != null) return vga.write(usage);
+    const dev = @import("fs/blockdev.zig").findByName(name) orelse return vga.write("mount: device not found\n");
+    const bytes = @import("fs/ext4.zig").mount(dev) catch |err| {
+        vga.write("mount: ");
+        vga.write(@errorName(err));
+        return vga.write("\n");
+    };
+    vga.write("ext4 read-only at /mnt/ext4, bytes=");
+    vga.writeDec(bytes);
+    vga.write("\n");
 }
 
 fn runLsblk(_: []const u8) void {
@@ -807,8 +824,20 @@ fn confirmDiskWrite() bool {
     }
 }
 
-/// df — disk usage summary for the FAT16 volume.
+/// Use the ext4 superblock counters without scanning a multi-TiB volume.
 fn runDf(_: []const u8) void {
+    if (@import("fs/ext4.zig").usage()) |space_info| {
+        vga.write("ext4 ");
+        vga.write(space_info.path);
+        vga.write("  total MiB: ");
+        vga.writeDec(space_info.total >> 20);
+        vga.write("  free MiB: ");
+        vga.writeDec(space_info.free >> 20);
+        vga.write("  free inodes: ");
+        vga.writeDec(space_info.free_inodes);
+        vga.write("\n");
+        if (!fat16.isMounted()) return;
+    }
     fat16.printInfo();
 }
 

@@ -1000,9 +1000,36 @@ pub fn isMounted() bool {
     return fs_mounted;
 }
 
+// Only release our own idle GPT automount from live setup. Raw and MBR
+// volumes may host the live USB or the running kernel log.
+pub fn installerCanUnmount(disk: *blockdev.BlockDevice) bool {
+    if (!fs_mounted or disk.retained or disk.read_only or bootSystemId() != null) return false;
+    const dev = volume.fat_dev orelse return false;
+    const part = partition.getPartitionFromDev(dev) orelse return false;
+    if (!part.online or part.parent_dev != disk or part.gpt_guid == null or !dev.retained) return false;
+    for (partition.partitions[0..partition.partition_count]) |*other| {
+        if (other.online and other.parent_dev == disk and other != part and other.block_dev.retained) return false;
+    }
+    for (open_handle_used) |busy| if (busy) return false;
+    return true;
+}
+
+pub fn installerUnmount(disk: *blockdev.BlockDevice) !void {
+    if (!installerCanUnmount(disk)) return error.Mounted;
+    // Keep unmarked Limine media protected even on a GPT USB stick.
+    if ((try lookup(volume.root_cluster, "limine.conf")) != null and systemId() == null) return error.ProtectedDisk;
+    if (!sync()) return error.FlushFailed;
+    if (!vfs.unmount(mountPoint())) return error.Mounted;
+    volume.fat_dev.?.retained = false;
+    fs_mounted = false;
+    volume = .{};
+    file_count = 0;
+    mount_point_len = 0;
+}
+
 pub fn allowAutomaticLog() bool {
     const part = partition.getPartitionFromDev(volume.fat_dev orelse return false) orelse return true;
-    return part.gpt_guid == null or bootSystemId() != null;
+    return part.gpt_guid == null or (bootSystemId() != null and bootRootId() == null);
 }
 
 pub fn dedicatedSystem(id: SystemId) bool {
@@ -1141,7 +1168,7 @@ pub const EspFile = struct {
     bytes: []const u8,
 };
 
-const esp_dirs = [_][]const u8{ "/EFI", "/EFI/BOOT", "/boot", "/bin", "/home", "/etc" };
+const esp_dirs = [_][]const u8{ "/EFI", "/EFI/BOOT", "/boot" };
 
 pub fn checkEspSpace(sectors: u64, files: []const EspFile) !void {
     const layout = layoutFor(std.math.cast(u32, sectors) orelse return error.UnsupportedGeometry, 0) orelse return error.UnsupportedGeometry;
@@ -1285,6 +1312,21 @@ fn configId(bytes: []const u8) ?SystemId {
     return bytes[id_prefix.len..][0..32].*;
 }
 
+pub const root_prefix = "# zirconium-root ";
+pub fn rootFromMenu(bytes: []const u8) ?SystemId {
+    const off = id_prefix.len + 35;
+    if (bytes.len < off + root_prefix.len + 32 or !std.mem.startsWith(u8, bytes[off..], root_prefix)) return null;
+    return bytes[off + root_prefix.len ..][0..32].*;
+}
+pub fn bootRootId() ?SystemId {
+    for (@import("../kernel/boot_modules.zig").list()) |mod| {
+        if (std.mem.eql(u8, mod.name, "limine.conf")) return rootFromMenu(mod.bytes);
+    }
+    return null;
+}
+pub fn systemPartition() ?*partition.Partition {
+    return partition.getPartitionFromDev(volume.fat_dev orelse return null);
+}
 pub fn bootSystemId() ?SystemId {
     for (@import("../kernel/boot_modules.zig").list()) |mod| {
         if (std.mem.eql(u8, mod.name, "limine.conf")) return configId(mod.bytes);

@@ -4,7 +4,7 @@ Bare-metal x86_64 OS kernel in Zig that is now **a virtual machine monitor (ZVM)
 guest operating systems (Linux, Android, XNU, BSD) and its own shell is the *supervisor's
 console*, not a program runner. Limine boot, identity-mapped 2 MB pages (first
 64 GB), SMP via ACPI MADT + AP trampoline, VGA-text shell + framebuffer GUI, custom TCP/IP
-over e1000/rtl8169/USB-Wi-Fi, VFS (ramfs + FAT16/FAT32 over virtio-blk), ring 3 with native
+over e1000/rtl8169/USB-Wi-Fi, VFS (ramfs, FAT16/FAT32 and ext4), ring 3 with native
 INT 0x80 syscalls **and** foreign binaries (static Linux ELF via the `syscall` instruction,
 Win32 PE32+ via INT 0x81 thunks), a modular USB stack with a unified HID/input layer, a
 minimal Lua interpreter, and a small dillo web browser. QEMU is primary; `create_usb.sh`
@@ -131,7 +131,7 @@ multi-controller USB, and — when `disk.img` exists — one with
 | `tools/test_fat32_log.py` | Boots a FAT32 image and checks mount, `KERNEL.LOG`, nested dirs, multi-cluster append/copy. |
 | `tools/test_poweroff.py` | Checks that guest `poweroff` exits QEMU on `pc` and `q35` with BIOS and optional OVMF. Use a production ISO. |
 | `tools/test_acpi_smp.py --ovmf-code CODE.fd --ovmf-vars VARS.fd` | Boots the production ISO with four CPUs under SeaBIOS and OVMF. Checks RSDP discovery, AP startup and the shell prompt. |
-| `tools/test_persistence.py --ovmf-code CODE.fd --ovmf-vars VARS.fd [--check-menu]` | Use a production ISO and its matching kernel. Tests setup, FAT32 files, DHCP, viewport, autostart and two kernel rotations. The optional Unix monitor drives Limine 8.7's previous entry with keyboard input. |
+| `tools/test_persistence.py --ovmf-code CODE.fd --ovmf-vars VARS.fd [--check-menu]` | Use a production ISO and its matching kernel. Tests setup, ext4 files, DHCP, viewport, autostart and two kernel rotations. The optional Unix monitor drives Limine 8.7's previous entry with keyboard input. |
 | `tools/test_install.py --ovmf-code CODE.fd --ovmf-vars VARS.fd --profile all --errors` | Installs from a production ISO onto temporary virtio, AHCI, NVMe and USB images. Boots without the ISO, checks module hashes and exercises refusal and error paths. |
 | `tools/test_boot_modules.py` | Compares module sizes and SHA-256 from guest serial with host files. Accepts production ISOs built from the same kernel and optional OVMF firmware. |
 | `tools/test_gpt.py` | Replaces a partition table in QEMU, checks live rediscovery and verifies the image with `sgdisk -v`. Run against a production ISO. |
@@ -258,14 +258,44 @@ ring-3 images at 48 MiB.
 - **The ISO is BIOS+UEFI hybrid**, so one image boots real hardware either way. The BIOS
   path is the default in the QEMU harnesses. The module test also accepts OVMF for UEFI.
 
+## ext4 system and data volumes
+
+- New installations use a 40 MiB FAT32 ESP for targets below 128 MiB,
+  otherwise 64 MiB. The rest of the selected space becomes a native
+  64-bit ext4 filesystem (4 KiB blocks, 512-byte sectors). The loader,
+  menu and rotating kernels live on the ESP. The ext4 volume is mounted
+  at `/mnt/system` and supplies `/bin`, `/home`, `/etc` and KERNEL.LOG.
+- `src/fs/ext4_system.zig` formats a limited, non-journaled ext4 layout
+  with checksummed group descriptors, lazy bitmaps and inode tables.
+  Only this layout on the identified system partition is writable.
+  Writes use the four in-inode extents, one block per directory, 256
+  inodes per 128 MiB group. No sparse writes, directory removal or
+  external extent-tree writes. Interrupted mutations can leave a dirty
+  filesystem requiring offline checking. No automatic repair.
+- `src/fs/ext4.zig` supports one mounted volume at a time. From a live
+  ISO use `lsblk`, then `mount ext4 ahci0p2` (substitute the actual
+  partition). Third-party volumes mount read-only at `/mnt/ext4`.
+  The reader accepts clean extent-based ext4 with 1/2/4 KiB blocks
+  and conventional group descriptor tables. Symlinks, encryption,
+  inline data, bigalloc and legacy block pointers are unsupported.
+  ZParted detects ext4 and blocks FAT format/label operations on it.
+- Run `python3 tools/test_ext4.py` to test read-only mounts on 20 TiB
+  via AHCI, virtio and NVMe. Run `tools/test_ext4_install.py` with
+  the same OVMF arguments as test_install.py for a 10 TiB installation
+  and disk-only reboots. Use a production ISO, e2fsprogs, sgdisk,
+  QEMU and a TMPDIR that supports large sparse files and SEEK_DATA.
+
 ## Installed systems
 
 - Use `install` from the local framebuffer shell (600x460 or larger)
   or F8 then I on the desktop to open the UEFI wizard. Press P or click Partition to choose
   an unmounted GPT Basic Data partition with no attributes, a MiB-aligned
-  start and only zero bytes (64 MiB recommended). Confirm the partition
-  name. The installer checks the entire range before changing its GPT type
-  to ESP. It leaves all other partitions and firmware boot order alone.
+  start, at least 48 MiB and only zero bytes. Alternatively choose
+  Unallocated and press S to set the combined allocation in MiB (default
+  64). Residual data in the selected gap can be overwritten. The installer
+  checks the entire existing partition before splitting it into an ESP
+  and an ext4 system partition. Both modes require enough GPT slots.
+  Existing siblings and the firmware boot order remain unchanged.
   Use UEFI Boot from File on that ESP at /EFI/ZIRCONIUM/BOOTX64.EFI or
   import /EFI/ZIRCONIUM/grub.cfg in GRUB. Erase disk replaces the whole GPT.
   COM1 retains the usage hint for bare `install`. An explicit
@@ -274,7 +304,8 @@ ring-3 images at 48 MiB.
   capacity checks. Keep Session objects in stable static storage. The
   plan references its snapshot and the file list references the menu.
   Whole-disk installs replay fresh GPT + install_esp. Partition installs
-  replay dedicated_esp alone via partition_apply.zig.
+  replay dedicated_esp or free_esp. The final system_root operation
+  splits exactly that approved extent before the GPT is committed.
   Only that whole-disk operation extends to the final usable LBA. Normal FAT editor partitions use basic data.
   GUI progress callbacks draw synchronously without polling the VFS.
 - `zparted` or F8 then Z opens the editor. It reads both GPTs directly
@@ -285,19 +316,22 @@ ring-3 images at 48 MiB.
   dosfstools. The live USB fixture also uses mcopy.
 - Add `--gui` to the OVMF test_install.py invocation to test graphical
   installation separately on VirtIO. The test checks cancellation, GPT,
-  FAT32, SHA-256 progress and boot without the ISO. Pass `--capture DIR`
+  FAT32, ext4, SHA-256 progress and boot without the ISO. Pass `--capture DIR`
   to keep PPM screenshots. The gate runs this test when OVMF is configured.
   Use --alongside with grub-mkstandalone and mcopy to exercise a foreign
   ESP, refusal on nonzero data, sibling hashes and GRUB chainloading.
+  Use --free-space to exercise creation in a gap with residual data.
 
 - A fresh `install` prefixes the menu with `# zirconium-esp <id> A`. The ID
   is the hex encoding of the GPT disk GUID for whole-disk installs or
-  the partition GUID for dedicated installs, in on-disk order. The
+  the partition GUID for dedicated installs, in on-disk order. A second
+  line `# zirconium-root <id>` gives the GPT root GUID and ext4 UUID.
+  Updates preserve this line. Older ESP-only installs retain FAT32 binds. The
   loader supplies that menu as a module. FAT32 selects the matching GPT
   partition ahead of ZLOG. A live ISO has no such prefix and never runs
   settings or autostart from an attached disk. Older unmarked installations
   do not activate these features.
-- At shell startup `src/system/installed.zig` binds the ESP's `/bin`, `/home`
+- At shell startup `src/system/installed.zig` binds the system volume's `/bin`, `/home`
   and `/etc` into the VFS. Other root paths remain on ramfs. The installer
   seeds `/bin/user_test` and a first-boot marker in `/etc/zirconium.conf`.
   The wizard reads keyboard or COM1, validates the hostname, and offers

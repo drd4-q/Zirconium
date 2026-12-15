@@ -177,6 +177,7 @@ def test_uefi_install(repo_root):
         run_command(install + ["--gui"], repo_root)
         if shutil.which("grub-mkstandalone") and shutil.which("mcopy"):
             run_command(install + ["--alongside"], repo_root)
+            run_command(install + ["--free-space"], repo_root)
         else:
             print("[SKIP] alongside requires grub-mkstandalone and mcopy")
 

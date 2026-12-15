@@ -232,17 +232,19 @@ fn scanGpt(dev: *blockdev.BlockDevice) void {
     // Register our dedicated ESP first even if its slot is beyond the
     // discovery limit. The normal pass de-duplicates an identical extent.
     const boot_id = @import("fat32.zig").bootSystemId();
+    const root_id = @import("fat32.zig").bootRootId();
     if (boot_id) |id| {
         if (entry_size == 128 and entry_lba == 2) {
             for (0..num_entries) |i| {
                 if (i % 4 == 0 and !dev.readFn(dev, entry_lba + i / 4, &sector_buf)) return;
                 const off = (i % 4) * 128;
                 const guid = sector_buf[off + 16 ..][0..16].*;
-                if (!std.mem.eql(u8, &std.fmt.bytesToHex(guid, .lower), &id) or !std.mem.eql(u8, sector_buf[off..][0..16], &esp_type_guid)) continue;
+                const hex = std.fmt.bytesToHex(guid, .lower);
+                const is_root = if (root_id) |rid| std.mem.eql(u8, &hex, &rid) and std.mem.eql(u8, sector_buf[off..][0..16], &@import("partition_plan.zig").linux_data) else false;
+                if (!is_root and (!std.mem.eql(u8, &hex, &id) or !std.mem.eql(u8, sector_buf[off..][0..16], &esp_type_guid))) continue;
                 const start = readU64(&sector_buf, off + 32);
                 const last = readU64(&sector_buf, off + 40);
                 if (start > 0 and last >= start and last < blockdev.totalSectors(dev)) registerPartition(dev, start, last - start + 1, i, guid);
-                break;
             }
         }
     }

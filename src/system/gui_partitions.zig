@@ -29,7 +29,8 @@ const Row = struct {
         const p = r.part() orelse return "Free";
         return switch (p.fs) {
             .unknown => "Unknown",
-            .empty => "New",
+            .ext4 => "ext4",
+            .empty => "Unformatted",
             .fat16 => "FAT16",
             .fat32 => "FAT32",
         };
@@ -43,6 +44,7 @@ const Row = struct {
         const p = r.part() orelse return if (r.legacy) 0xeac288 else 0x9db1bb;
         return switch (p.fs) {
             .unknown => 0xedbf83,
+            .ext4 => 0x73bbed,
             .empty => 0xc4adff,
             .fat16 => 0x89bff3,
             .fat32 => 0x70d9b0,
@@ -161,7 +163,7 @@ fn enabled(a: Focus) bool {
     const r = rows[selected];
     if (a == .new) return r.slot == null and maxMiB(r) > 0;
     const p = r.part() orelse return false;
-    return a == .delete or (p.fs != .unknown and (a != .label or p.fs != .empty));
+    return a == .delete or (p.fs != .unknown and p.fs != .ext4 and (a != .label or p.fs != .empty));
 }
 fn start(r: Row) u64 {
     return (r.range.first + 2047) & ~@as(u64, 2047);
@@ -404,7 +406,8 @@ fn sizeText(buf: []u8, r: model.Range) []const u8 {
 fn describe(buf: []u8, op: model.Operation) []const u8 {
     return switch (op) {
         .fresh => "Create empty GPT",
-        .install_esp, .dedicated_esp => "Create EFI system partition",
+        .system_root => "Create ext4 system partition",
+        .install_esp, .free_esp, .dedicated_esp => "Create EFI system partition",
         .recover => |c| fmt(buf, "Recover GPT from {s}", .{@tagName(c)}),
         .create, .delete => |k| fmt(buf, "{s}   LBA {d} - {d}", .{ @tagName(op), k.range.first, k.range.last }),
         .format => |f| fmt(buf, "Format {s}   LBA {d}", .{ @tagName(f.fs), f.key.range.first }),
@@ -456,7 +459,7 @@ pub fn draw(b: Rect) void {
         line.sub(0, 4, 4, 16).fill(if (i == selected and focus == .table) ui.accent else r.color());
         const label: [11]u8 = if (r.part()) |p| p.label else @splat(' ');
         const id = if (r.slot) |slot| fmt(&buf, "{s}p{d}", .{ diskName(), slot + 1 }) else if (r.legacy) "MBR" else "Unallocated";
-        const state: []const u8 = if (snapshot.locked) "Locked" else if (r.mounted()) "Mounted" else if (r.legacy) "Read only" else if (r.slot != null and r.part().?.fs == .unknown) "Delete only" else if (r.slot == null) "Free" else "Ready";
+        const state: []const u8 = if (snapshot.locked) "Locked" else if (r.mounted()) "Mounted" else if (r.legacy) "Read only" else if (r.slot != null and (r.part().?.fs == .unknown or r.part().?.fs == .ext4)) "Delete only" else if (r.slot == null) "Free" else "Ready";
         columns(line, .{ id, r.title(), &label, sizeText(&tmp, r.range), state }, bg, ui.ink);
     }
     const q = queue(b);
@@ -476,7 +479,7 @@ pub fn draw(b: Rect) void {
         const d = ui.Dialog.init(b);
         const title_text = switch (a) {
             .apply => fmt(&buf, "Write {d} operations! Type {s}", .{ plan.len, target }),
-            .new => fmt(&buf, "New partition   /   Size in MiB (1 - {d})", .{maxMiB(rows[selected])}),
+            .new => fmt(&buf, "New unformatted   /   MiB (1 - {d})", .{maxMiB(rows[selected])}),
             .label => if (pending_label != null) fmt(&buf, "Change label   /   Type {s} to confirm", .{target}) else "Volume label   /   Up to 11 characters",
             else => fmt(&buf, "{s}   /   Type {s} to confirm", .{ if (a == .gpt) @as([]const u8, "Replace GPT") else @tagName(a), target }),
         };

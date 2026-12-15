@@ -4,6 +4,7 @@ const ui = @import("gui_widgets.zig");
 const Rect = ui.Rect;
 const mapExtent = @import("gui_partitions.zig").mapExtent;
 const kb = @import("../drivers/keyboard.zig");
+const fat32 = @import("../fs/fat32.zig");
 const block = @import("../fs/blockdev.zig");
 const partition = @import("../fs/partition.zig");
 const install = @import("../programs/install.zig");
@@ -14,6 +15,7 @@ const Disk = struct {
     id: u64,
     raw: [32]u8,
     sectors: u64,
+    release_fat: bool,
     blocked: []const u8,
     fn name(d: *const Disk) []const u8 {
         return std.mem.sliceTo(&d.raw, 0);
@@ -21,9 +23,11 @@ const Disk = struct {
 };
 const model = @import("../fs/partition_plan.zig");
 const executor = @import("../fs/partition_apply.zig");
-const Choice = struct { slot: usize, key: model.Key, blocked: []const u8 };
-var choices: [128]Choice = undefined;
+const Choice = struct { max_mib: u64 = 0, slot: usize, target: install.Target, blocked: []const u8 };
+var choices: [257]Choice = undefined;
+var listed_fingerprint: [32]u8 = undefined;
 var picking = false;
+var sizing = false;
 var parent: usize = 0;
 var disks: [block.MAX_DEVICES]Disk = undefined;
 var count: usize = 0;
@@ -36,12 +40,13 @@ var error_text: []const u8 = "";
 var detail: [128]u8 = undefined;
 var stage: usize = 0;
 var bounds: Rect = undefined;
-const stages = [_][]const u8{ "Write and verify GPT", "Format EFI partition as FAT32", "Copy system and boot files", "Verify installed files with SHA-256" };
+const stages = [_][]const u8{ "Write and verify GPT", "Format EFI (FAT32) and system (ext4)", "Copy system and boot files", "Verify installed files with SHA-256" };
 
 fn fmt(buf: []u8, comptime format: []const u8, args: anytype) []const u8 {
     return std.fmt.bufPrint(buf, format, args) catch "?";
 }
 pub fn open() void {
+    sizing = false;
     picking = false;
     page = .choose;
     secondary = false;
@@ -50,7 +55,7 @@ pub fn open() void {
     selected = 0;
     for (block.devices[0..block.device_count]) |d| {
         if (partition.getPartitionFromDev(d) != null) continue;
-        disks[count] = .{ .id = d.registration, .raw = d.name, .sectors = block.totalSectors(d), .blocked = if (d.read_only) "Read only" else if (partition.overlapsMount(d)) "Mounted" else "" };
+        disks[count] = .{ .id = d.registration, .raw = d.name, .sectors = block.totalSectors(d), .release_fat = fat32.installerCanUnmount(d), .blocked = if (d.read_only) "Read only" else if (partition.overlapsMount(d)) "Mounted" else "" };
         count += 1;
     }
     if (count == 0) error_text = "No supported disks detected";
@@ -60,7 +65,7 @@ pub fn reviewing() bool {
     return page == .review or (page == .choose and picking);
 }
 pub fn modal() bool {
-    return page == .confirm;
+    return page == .confirm or sizing;
 }
 fn pickPartition() void {
     if (picking or count == 0 or !@import("../kernel/multiboot2.zig").uefi) return;
@@ -84,13 +89,27 @@ fn pickPartition() void {
     for (&t.parts, 0..) |slot, i| if (slot) |part| {
         const r = part.key.range;
         const entry = &t.entries[i];
-        var state: []const u8 = if (std.mem.eql(u8, entry[0..16], &model.esp_type_guid)) "ESP / protected" else if (!std.mem.eql(u8, entry[0..16], &model.basic_data) or !std.mem.allEqual(u8, entry[48..56], 0)) "Protected type" else if (part.fs != .unknown) "Existing filesystem" else if (r.first % 2048 != 0) "Unaligned" else if (r.last - r.first + 1 < 66581) "Too small" else "";
+        var state: []const u8 = if (std.mem.eql(u8, entry[0..16], &model.esp_type_guid)) "ESP / protected" else if (!std.mem.eql(u8, entry[0..16], &model.basic_data) or !std.mem.allEqual(u8, entry[48..56], 0)) "Protected type" else if (part.fs != .unknown) "Existing filesystem" else if (r.first % 2048 != 0) "Unaligned" else if (r.last - r.first + 1 < 48 * 2048) "Too small" else "";
         for (snap.mounts[0..snap.nmounts]) |m| if (m.overlaps(r)) {
             state = "Mounted";
         };
-        choices[n] = .{ .slot = i, .key = part.key, .blocked = state };
+        choices[n] = .{ .slot = i, .target = .{ .existing = part.key }, .blocked = state };
         n += 1;
     };
+    // Show one bounded, aligned target per gap, including on an empty GPT.
+    for (t.parts[0..t.count], 0..) |slot, i| {
+        if (slot != null) continue;
+        var cursor = t.usable.first;
+        while (t.gap(cursor)) |gap| {
+            cursor = gap.last + 1;
+            const start = std.mem.alignForward(u64, gap.first, 2048);
+            if (start > gap.last or gap.last - start + 1 < model.free_esp_sectors) continue;
+            const r: model.Range = .{ .first = start, .last = start + model.free_esp_sectors - 1 };
+            choices[n] = .{ .slot = i, .target = .{ .free = r }, .max_mib = (gap.last - start + 1) / 2048, .blocked = "" };
+            n += 1;
+        }
+        break;
+    }
     if (n == 0) {
         error_text = "Create a blank partition in ZParted first.";
         return;
@@ -98,20 +117,32 @@ fn pickPartition() void {
     parent = selected;
     count = n;
     selected = 0;
+    listed_fingerprint = snap.fingerprint;
     picking = true;
     secondary = false;
     error_text = "";
 }
 fn available() bool {
-    return count != 0 and (if (picking) choices[selected].blocked.len == 0 else disks[selected].blocked.len == 0) and @import("../kernel/multiboot2.zig").uefi;
+    return count != 0 and (if (picking) choices[selected].blocked.len == 0 else disks[selected].blocked.len == 0 or disks[selected].release_fat) and @import("../kernel/multiboot2.zig").uefi;
 }
 fn small(b: Rect) bool {
     return b.w < 572 or b.h < 380;
+}
+fn sizeDialog() void {
+    if (page != .choose or !picking or choices[selected].target != .free) return;
+    sizing = true;
+    secondary = false;
+    input.len = 0;
+    error_text = "";
 }
 fn back() void {
     secondary = false;
     input.len = 0;
     error_text = "";
+    if (sizing) {
+        sizing = false;
+        return;
+    }
     switch (page) {
         .confirm => page = .review,
         .review => page = .choose,
@@ -138,6 +169,18 @@ fn verifyProgress() void {
 
 fn advance(b: Rect) void {
     if (secondary) return back();
+    if (sizing) {
+        const c = &choices[selected];
+        const size = std.fmt.parseInt(u64, input.value(), 10) catch 0;
+        if (size < 64 or size > c.max_mib) {
+            error_text = fmt(&detail, "Enter 64 to {d} MiB", .{c.max_mib});
+            return;
+        }
+        c.target.free.last = c.target.free.first + size * 2048 - 1;
+        error_text = "";
+        sizing = false;
+        return;
+    }
     error_text = "";
     switch (page) {
         .choose => {
@@ -154,15 +197,24 @@ fn advance(b: Rect) void {
                 error_text = "Disk changed. Refresh the list.";
                 return;
             }
-            session.prepareTarget(d, if (picking) choices[selected].key else null) catch |err| {
+            if (!picking and disk.release_fat) {
+                fat32.installerUnmount(d) catch |err| {
+                    error_text = fmt(&detail, "Cannot unmount FAT32: {s}", .{@errorName(err)});
+                    return;
+                };
+                disk.release_fat = false;
+                disk.blocked = "";
+                serial.serialWrite("[INSTALL-GUI] Unmounted idle FAT32 for review.\n");
+            }
+            session.prepareTarget(d, if (picking) choices[selected].target else null) catch |err| {
                 error_text = switch (err) {
-                    error.UnsupportedGeometry, error.NoSpace => "Not enough space for the FAT32 system volume.",
+                    error.UnsupportedGeometry, error.NoSpace => "Need space for FAT32 EFI and ext4 (48 MiB minimum).",
                     error.ProtectedDisk, error.Mounted => "System or mounted disk. Choose another device.",
                     else => fmt(&detail, "{s}: {s}", .{ session.step, @errorName(err) }),
                 };
                 return;
             };
-            if (picking and session.slot != choices[selected].slot) {
+            if (picking and (session.slot != choices[selected].slot or !std.mem.eql(u8, &listed_fingerprint, &session.snapshot.fingerprint))) {
                 error_text = "Partition changed. Refresh the list.";
                 return;
             }
@@ -183,7 +235,7 @@ fn advance(b: Rect) void {
             session.execute(.{ .formatting = formatProgress, .copying = copyProgress, .verifying = verifyProgress }) catch |err| {
                 page = .failed;
                 const step = if (std.mem.eql(u8, session.step, "GPT")) session.report.step else session.step;
-                error_text = fmt(&detail, "{s}: {s}", .{ step, @errorName(err) });
+                error_text = if (err == error.PartitionNotEmpty) "PartitionNotEmpty - choose Unallocated to keep data." else fmt(&detail, "{s}: {s}", .{ step, @errorName(err) });
                 serial.serialWrite("[INSTALL-GUI] Failed: ");
                 serial.serialWrite(error_text);
                 serial.serialWrite("\n");
@@ -198,6 +250,20 @@ fn advance(b: Rect) void {
 }
 pub fn key(b: Rect, k: u8) void {
     if (small(b)) return;
+    if (sizing) {
+        switch (k) {
+            27 => back(),
+            '\r', '\n' => advance(b),
+            kb.KEY_TAB, '\t', kb.KEY_LEFT, kb.KEY_RIGHT => secondary = !secondary,
+            8, '0'...'9' => {
+                input.key(k);
+                error_text = "";
+            },
+            else => {},
+        }
+        return;
+    }
+    if (k == 's' and page == .choose) return sizeDialog();
     switch (k) {
         27 => back(),
         'p' => if (page == .choose) pickPartition() else if (page == .confirm) {
@@ -240,7 +306,7 @@ pub fn click(b: Rect, x: i32, y: i32) void {
         }
         return;
     }
-    if (page == .choose and !picking and b.sub(22, b.h - 56, 180, 34).hit(x, y)) return pickPartition();
+    if (page == .choose and b.sub(22, b.h - 56, 180, 34).hit(x, y)) return if (picking) sizeDialog() else pickPartition();
     if (page == .choose) if (list(b).at(x, y)) |i| if (i < count) {
         selected = i;
         if (@import("../kernel/multiboot2.zig").uefi) error_text = "";
@@ -278,16 +344,25 @@ fn currentLayout(bar: Rect) void {
     }
 }
 
+fn newLayout(bar: Rect, esp: model.Range, system: model.Range) void {
+    const left = mapExtent(bar, esp, session.snapshot.sectors);
+    const right = mapExtent(bar, system, session.snapshot.sectors);
+    right.fill(ui.accent);
+    right.sub(8, 0, right.w - 12, right.h).text("ext4 system", ui.paper, ui.accent);
+    left.sub(0, 0, @max(1, left.w), left.h).fill(0xb2a2ff);
+    left.sub(8, 0, left.w - 12, left.h).text("EFI FAT32", ui.paper, 0xb2a2ff);
+}
 pub fn draw(b: Rect) void {
     b.fill(ui.paper);
     if (small(b)) {
         b.text("F6  Zoom to install", ui.accent, ui.paper);
         return;
     }
+    const creating = picking and choices[selected].target == .free;
     var buf: [128]u8 = undefined;
     const w = b.w - 44;
     const title: []const u8 = switch (page) {
-        .choose => if (picking) "01    Choose an empty GPT partition" else "01    Select a disk, then choose partition or erase disk",
+        .choose => if (picking) "01    Choose a partition or unallocated space" else "01    Select a disk, then choose partition or erase disk",
         .review, .confirm => "02    Review the new layout",
         .running => "03    Installing Zirconium",
         .done => "Installation complete",
@@ -308,26 +383,33 @@ pub fn draw(b: Rect) void {
                 if (i == selected) row.sub(0, 0, 4, 32).fill(ui.accent);
                 if (picking) {
                     const c = choices[i];
+                    if (c.target == .free) {
+                        row.sub(10, 0, 196, 32).text("Unallocated", ui.ink, bg);
+                        row.sub(208, 0, 132, 32).text(fmt(&buf, "{d} MiB", .{(c.target.free.last - c.target.free.first + 1) / 2048}), ui.ink, bg);
+                        row.sub(344, 0, w - 350, 32).text(fmt(&buf, "New p{d} @ {d} MiB", .{ c.slot + 1, c.target.free.first / 2048 }), ui.accent, bg);
+                        continue;
+                    }
                     row.sub(10, 0, 196, 32).text(fmt(&buf, "{s}p{d}", .{ disk.name(), c.slot + 1 }), ui.ink, bg);
-                    row.sub(208, 0, 132, 32).text(fmt(&buf, "{d} MiB", .{(c.key.range.last - c.key.range.first + 1) / 2048}), ui.ink, bg);
+                    row.sub(208, 0, 132, 32).text(fmt(&buf, "{d} MiB", .{(c.target.existing.range.last - c.target.existing.range.first + 1) / 2048}), ui.ink, bg);
                     row.sub(344, 0, w - 350, 32).text(if (c.blocked.len != 0) c.blocked else "Must be zero-filled", if (c.blocked.len != 0) ui.muted else ui.accent, bg);
                     continue;
                 }
                 row.sub(10, 0, 196, 32).text(disk.name(), ui.ink, bg);
                 row.sub(208, 0, 132, 32).text(fmt(&buf, "{d} MiB", .{disk.sectors / 2048}), ui.ink, bg);
-                row.sub(344, 0, w - 350, 32).text(if (disk.blocked.len == 0) "Whole disk" else disk.blocked, ui.muted, bg);
+                row.sub(344, 0, w - 350, 32).text(if (disk.release_fat) "FAT32 mounted" else if (disk.blocked.len == 0) "Whole disk" else disk.blocked, ui.muted, bg);
             }
         },
         .review, .confirm => {
             const range = session.plan.preview.parts[session.slot orelse 0].?.key.range;
+            const root_range = session.plan.preview.parts[session.root_slot].?.key.range;
+            const root_mib = (root_range.last - root_range.first + 1) / 2048;
+            const esp_mib = (range.last - range.first + 1) / 2048;
             if (picking) {
-                b.sub(22, 94, w, 26).text(fmt(&buf, "Install on {s} only   /   {d} MiB", .{ session.targetName(), (range.last - range.first + 1) / 2048 }), ui.accent, ui.paper);
+                b.sub(22, 94, w, 26).text(fmt(&buf, "{s}  /  EFI {d} MiB + ext4 p{d} {d} MiB", .{ session.targetName(), esp_mib, session.root_slot + 1, root_mib }), ui.accent, ui.paper);
                 const bar = b.sub(22, 130, w, 42);
                 currentLayout(bar);
-                const extent = mapExtent(bar, range, session.snapshot.sectors);
-                extent.fill(ui.accent);
-                extent.sub(6, 0, extent.w - 8, 42).text("Zirconium", ui.paper, ui.accent);
-                b.sub(22, 184, w, 26).text("Selected partition becomes a separate FAT32 ESP.", ui.ink, ui.paper);
+                newLayout(bar, range, root_range);
+                b.sub(22, 184, w, 26).text(fmt(&buf, "{s} LBA {d} - {d}", .{ if (creating) @as([]const u8, "Use free space") else "Split selected partition", range.first, root_range.last }), ui.ink, ui.paper);
                 b.sub(22, 214, w, 26).text("Other partitions and UEFI boot order stay unchanged.", ui.ink, ui.paper);
                 b.sub(22, 244, w, 26).text("Boot from file: /EFI/ZIRCONIUM/BOOTX64.EFI", ui.muted, ui.paper);
             } else {
@@ -340,10 +422,8 @@ pub fn draw(b: Rect) void {
                 }
                 const bar = b.sub(22, 130 + extra, w, 52);
                 bar.fill(ui.panel);
-                const esp = mapExtent(bar, range, session.snapshot.sectors);
-                esp.fill(0xb2a2ff);
-                esp.sub(10, 0, esp.w - 16, 52).text(fmt(&buf, "{s}p1    EFI System Partition    FAT32    {d} MiB", .{ session.name(), (range.last - range.first + 1) / 2048 }), ui.paper, 0xb2a2ff);
-                b.sub(22, 194 + extra, w, 26).text(fmt(&buf, "GPT    /    LBA {d} - {d}", .{ range.first, range.last }), ui.ink, ui.paper);
+                newLayout(bar, range, root_range);
+                b.sub(22, 194 + extra, w, 26).text(fmt(&buf, "p1  FAT32 EFI  {d} MiB    /    p2  ext4 system  {d} MiB", .{ esp_mib, root_mib }), ui.ink, ui.paper);
                 b.sub(22, 230 + extra, w, 26).text("All partitions and files on this disk will be lost.", ui.warning, ui.paper);
                 b.sub(22, 258 + extra, w, 26).text("For dual boot go back and select Partition.", ui.muted, ui.paper);
             }
@@ -355,7 +435,7 @@ pub fn draw(b: Rect) void {
             for (stages, 0..) |text, i| {
                 const r = b.sub(22, 148 + @as(i32, @intCast(i)) * 28, w, 26);
                 r.sub(0, 0, 40, 26).text(if (i < done) "OK" else if (i == stage and page == .failed) "!" else if (i == stage) ">" else "-", ui.accent, ui.paper);
-                r.sub(40, 0, w - 40, 26).text(if (picking and i == 0) "Check empty partition, write and verify GPT" else text, if (i <= done) ui.ink else ui.muted, ui.paper);
+                r.sub(40, 0, w - 40, 26).text(if (picking and !creating and i == 0) "Check empty partition, write and verify GPT" else text, if (i <= done) ui.ink else ui.muted, ui.paper);
             }
             if (page == .done) b.sub(22, 265, w, 26).text(if (picking) "UEFI: Boot from file  /EFI/ZIRCONIUM/BOOTX64.EFI" else "Remove the installation media and reboot.", ui.accent, ui.paper);
             if (page == .failed) b.sub(22, 265, w, 26).text(if (session.report.started) "Partial writes possible. Check the disk before retrying." else if (std.mem.eql(u8, session.report.step, "Check empty partition")) "Cannot confirm an empty partition. No writes made." else "Stopped before writing to disk.", ui.warning, ui.paper);
@@ -363,17 +443,23 @@ pub fn draw(b: Rect) void {
     }
     if (!modal()) b.sub(22, b.h - 86, w, 24).text(error_text, ui.warning, ui.paper);
     if (page == .running) return;
+    if (page == .choose and creating) b.sub(22, b.h - 56, 180, 34).button("S  Size (MiB)", true, false);
     if (page == .choose and !picking) b.sub(22, b.h - 56, 180, 34).button("P  Partition", count > 0, false);
     if (page == .choose or page == .review) backButton(b).button(if (page == .choose and !picking) "Refresh" else "Back", true, secondary);
     const enabled = page != .choose or available();
     nextButton(b).button(switch (page) {
-        .choose => if (picking) "Review" else "Erase disk...",
+        .choose => if (picking) "Review" else if (count > 0 and disks[selected].release_fat) "Unmount & review" else "Erase & install",
         .review, .confirm => if (picking) "Confirm target" else "Confirm erase",
         else => "Disk list",
     }, enabled, !secondary and enabled);
     if (modal()) {
         const d = ui.Dialog.init(b);
-        d.draw(if (picking) fmt(&buf, "Format partition? Type {s}", .{session.targetName()}) else fmt(&buf, "Erase disk? Type {s}", .{session.name()}), if (error_text.len == 0) "This cannot be undone." else error_text, "Install", secondary);
+        if (sizing) {
+            d.draw(fmt(&buf, "EFI + ext4 size (64 to {d} MiB)", .{choices[selected].max_mib}), if (error_text.len > 0) error_text else "Includes 40 or 64 MiB for the EFI partition.", "Set size", secondary);
+            input.draw(d.field);
+            return;
+        }
+        d.draw(if (creating) fmt(&buf, "Create EFI + ext4? Type {s}", .{session.targetName()}) else if (picking) fmt(&buf, "Split for EFI + ext4? Type {s}", .{session.targetName()}) else fmt(&buf, "Erase & install? Type {s}", .{session.name()}), if (error_text.len != 0) error_text else if (creating) "Old data in these free sectors will be lost." else "This cannot be undone.", "Install", secondary);
         input.draw(d.field);
     }
 }

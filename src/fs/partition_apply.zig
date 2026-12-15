@@ -226,16 +226,31 @@ noinline fn apply(d: *Device, p: *m.Plan, r: *Report) !void {
     // Only the final surviving extent may be formatted. Never execute a
     // stale job against the replacement of a deleted partition.
     var jobs: [128]Job = @splat(.{});
-    for (p.queue[0..p.len]) |op| {
-        const key = switch (op) {
+    const split = p.queue[p.len - 1] == .system_root;
+    for (p.queue[0..p.len], 0..) |op, index| {
+        if (op == .system_root) {
+            if (index + 1 != p.len) return error.InvalidEsp;
+            continue;
+        }
+        var key = switch (op) {
             .format => op.format.key,
             .install_esp => op.install_esp,
+            .free_esp => op.free_esp,
             .dedicated_esp => op.dedicated_esp,
             .label => op.label.key,
             else => continue,
         };
-        const i = t.find(key) catch continue;
-        if (op == .format or op == .install_esp or op == .dedicated_esp) jobs[i] = .{ .format = true } else jobs[i].label = true;
+        if (split and index + 2 == p.len) {
+            // The full original range is still checked for blankness below.
+            for (&t.parts) |slot| if (slot) |part| {
+                if (mem.eql(u8, &part.key.guid, &key.guid)) key = part.key;
+            };
+        }
+        const i = t.find(key) catch {
+            if (split) return error.StaleTarget;
+            continue;
+        };
+        if (op == .format or op == .install_esp or op == .free_esp or op == .dedicated_esp) jobs[i] = .{ .format = true } else jobs[i].label = true;
     }
     for (jobs, 0..) |job, i| {
         if (!job.format and !job.label) continue;
@@ -248,8 +263,10 @@ noinline fn apply(d: *Device, p: *m.Plan, r: *Report) !void {
             if (part.fs == .fat16) try fat16.checkFormat(&v.block_dev) else try fat32.checkFormat(&v.block_dev);
         } else try volumeLabel(&v.block_dev, part, .check);
     }
+    const expected_len: usize = if (split) 2 else 1;
+    if (p.queue[0] == .free_esp and p.len != expected_len) return error.InvalidEsp;
     if (p.queue[0] == .dedicated_esp) {
-        if (p.len != 1) return error.InvalidEsp;
+        if (p.len != expected_len) return error.InvalidEsp;
         r.step = "Check empty partition";
         try requireBlank(d, p.queue[0].dedicated_esp.range);
     }

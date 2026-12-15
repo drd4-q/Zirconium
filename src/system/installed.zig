@@ -62,12 +62,17 @@ fn checkMode(w: u32, h: u32) !void {
     if (w < 320 or h < 200 or w > 16384 or h > 16384) return error.InvalidResolution;
 }
 
+const ext4 = @import("../fs/ext4.zig");
+fn replaceVerified(name: []const u8, bytes: []const u8) !void {
+    if (fat.bootRootId() != null) return ext4.replaceVerified(name, bytes);
+    return fat.replaceVerified(name, bytes);
+}
 fn save(next: Settings) !void {
     var buf: [512]u8 = undefined;
     if (!eql(u8, current.name(), next.name())) {
-        try fat.replaceVerified("/etc/hostname", try std.fmt.bufPrint(&buf, "{s}\n", .{next.name()}));
+        try replaceVerified("/etc/hostname", try std.fmt.bufPrint(&buf, "{s}\n", .{next.name()}));
     }
-    try fat.replaceVerified(path, try next.render(&buf));
+    try replaceVerified(path, try next.render(&buf));
     current = next;
     _ = env.set("HOSTNAME", current.name());
 }
@@ -135,7 +140,12 @@ pub fn start(read: ReadLine) !void {
     if (!eql(u8, &id, &disk)) return error.WrongDisk;
     _ = vfs.mkdir("/bin");
     _ = vfs.mkdir("/home");
-    if (!vfs.bindSubtrees(fat.mountPoint(), &.{ "/bin", "/home", "/etc" })) return error.BindFailed;
+    const source = if (fat.bootRootId()) |rid| blk: {
+        try ext4.mountSystem(rid);
+        _ = @import("kernel_log.zig").init(ext4.system_path);
+        break :blk ext4.system_path;
+    } else fat.mountPoint();
+    if (!vfs.bindSubtrees(source, &.{ "/bin", "/home", "/etc" })) return error.BindFailed;
     _ = env.set("HOME", "/home");
     _ = env.set("PATH", "/bin");
     var buf: [512]u8 = undefined;

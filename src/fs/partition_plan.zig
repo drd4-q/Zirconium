@@ -14,7 +14,7 @@ pub const esp_type_guid = [16]u8{
 };
 
 pub const basic_data: Guid = .{ 0xa2, 0xa0, 0xd0, 0xeb, 0xe5, 0xb9, 0x33, 0x44, 0x87, 0xc0, 0x68, 0xb6, 0xb7, 0x26, 0x99, 0xc7 };
-pub const Fs = enum { unknown, empty, fat16, fat32 };
+pub const Fs = enum { unknown, empty, fat16, fat32, ext4 };
 pub const Range = struct {
     first: u64,
     last: u64,
@@ -229,17 +229,33 @@ pub const Snapshot = struct {
             var boot: Sector = undefined;
             try reader.read(p.key.range.first, &boot);
             probe(p, &boot);
+            // The ext superblock starts 1024 bytes into the partition.
+            if (p.fs == .unknown and p.key.range.last - p.key.range.first >= 3) {
+                try reader.read(p.key.range.first + 2, &boot);
+                if (get(u16, &boot, 56) == 0xef53 and get(u32, &boot, 96) & 0x40 != 0) {
+                    p.fs = .ext4;
+                    for (&p.label, boot[120..131]) |*c, byte| {
+                        if (byte == 0) break;
+                        c.* = if (std.ascii.isPrint(byte)) byte else '?';
+                    }
+                }
+            }
         };
         return true;
     }
 };
+
+pub const linux_data: Guid = .{ 0xaf, 0x3d, 0xc6, 0x0f, 0x83, 0x84, 0x72, 0x47, 0x8e, 0x79, 0x3d, 0x69, 0xd8, 0x47, 0x7d, 0xe4 };
+pub const free_esp_sectors: u64 = 64 * 2048;
 
 pub const Operation = union(enum) {
     fresh: Guid,
     recover: Copy,
     create: Key,
     install_esp: Key,
+    free_esp: Key,
     dedicated_esp: Key,
+    system_root: Guid,
     delete: Key,
     format: struct { key: Key, fs: Fs },
     label: struct { key: Key, text: [11]u8 },
@@ -313,7 +329,7 @@ pub const Plan = struct {
     }
     pub fn needsConfirmation(p: *const Plan, op: Operation) bool {
         const k = switch (op) {
-            .fresh, .recover, .install_esp, .dedicated_esp => return true,
+            .fresh, .recover, .install_esp, .free_esp, .dedicated_esp, .system_root => return true,
             .create => return false,
             .delete => op.delete,
             .format => op.format.key,
@@ -375,6 +391,38 @@ pub const Plan = struct {
             },
             else => if (!p.ready) return error.NeedsTable,
         }
+        if (op == .system_root) {
+            // Split only the extent already authorized by the installer.
+            // No other GPT entry can shrink, even on replay.
+            if (p.len == 0) return error.InvalidEsp;
+            const original = switch (p.queue[p.len - 1]) {
+                .dedicated_esp => |k| k,
+                .install_esp => |k| k,
+                .free_esp => |k| k,
+                else => return error.InvalidEsp,
+            };
+            const i = try t.find(original);
+            const r = original.range;
+            const n = r.last - r.first + 1;
+            if (n < 48 * 2048) return error.UnsupportedGeometry;
+            const start = r.first + (if (n >= 128 * 2048) @as(u64, 64) else 40) * 2048;
+            if (p.used(op.system_root) or same(original.guid, op.system_root)) return error.InvalidGuid;
+            for (t.parts[0..t.count], 0..) |slot, j| {
+                if (slot != null) continue;
+                t.parts[i].?.key.range.last = start - 1;
+                put(&t.entries[i], 40, start - 1);
+                const e = &t.entries[j];
+                e.* = @splat(0);
+                e[0..16].* = linux_data;
+                e[16..32].* = op.system_root;
+                put(e, 32, start);
+                put(e, 40, r.last);
+                for ("Zirconium root", 0..) |ch, k| put(e, 56 + k * 2, @as(u16, ch));
+                t.parts[j] = .{ .key = .{ .guid = op.system_root, .range = .{ .first = start, .last = r.last } }, .fs = .ext4, .label = "ZIRCONIUM  ".* };
+                return;
+            }
+            return error.TableFull;
+        }
         if (op == .dedicated_esp) {
             if (s.health != .healthy or p.len != 0) return error.InvalidEsp;
             const k = op.dedicated_esp;
@@ -389,15 +437,17 @@ pub const Plan = struct {
             t.parts[i] = .{ .key = k, .fs = .fat32, .label = "NO NAME    ".* };
             return;
         }
-        const esp = op == .install_esp;
+        const esp = op == .install_esp or op == .free_esp;
         if (op == .create or esp) {
-            const k = if (esp) op.install_esp else op.create;
+            const k = if (op == .free_esp) op.free_esp else if (esp) op.install_esp else op.create;
             const r = k.range;
             try t.check(k);
             if (p.used(k.guid)) return error.InvalidGuid;
             // The whole-disk installer uses the last usable sector, just
             // before the backup array. Normal editor extents stay MiB aligned.
-            if (esp) {
+            if (op == .free_esp) {
+                if (s.health != .healthy or p.len != 0 or r.first % 2048 != 0 or (r.last + 1) % 2048 != 0 or r.last - r.first + 1 < free_esp_sectors) return error.InvalidEsp;
+            } else if (esp) {
                 if (p.len != 1 or p.queue[0] != .fresh or r.first != esp_start_lba or r.last != t.usable.last) return error.InvalidEsp;
             } else if (r.first % 2048 != 0 or (r.last + 1) % 2048 != 0) return error.Unaligned;
             try p.unmounted(r);
@@ -431,7 +481,7 @@ pub const Plan = struct {
             t.entries[i] = @splat(0);
             return;
         }
-        if (part.fs == .unknown) return error.UnknownFilesystem;
+        if (part.fs == .unknown or part.fs == .ext4) return error.UnknownFilesystem;
         if (op == .format) {
             const size = k.range.last - k.range.first + 1;
             if (k.range.first > 0xffffffff) return error.UnsupportedGeometry;

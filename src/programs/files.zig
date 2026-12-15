@@ -238,7 +238,7 @@ pub fn cmdWrite(args: []const u8) void {
     };
     defer vfs.close(handle);
 
-    _ = vfs.write(handle, text);
+    if (vfs.write(handle, text) != text.len) vga.write("  write: incomplete write\n");
 }
 
 pub fn cmdAppend(args: []const u8) void {
@@ -278,7 +278,7 @@ pub fn cmdAppend(args: []const u8) void {
         return;
     };
     defer vfs.close(handle);
-    _ = vfs.write(handle, args[text_start..]);
+    if (vfs.write(handle, args[text_start..]) != args.len - text_start) vga.write("  append: incomplete write\n");
 }
 
 pub fn cmdCd(args: []const u8) void {
@@ -350,7 +350,7 @@ pub fn cmdCopy(args: []const u8) void {
     while (true) {
         const n = vfs.read(in, &buf);
         if (n == 0) break;
-        _ = vfs.write(out, buf[0..n]);
+        if (vfs.write(out, buf[0..n]) != n) return vga.write("  cp: incomplete write\n");
         total += n;
     }
     vga.write("  Copied ");

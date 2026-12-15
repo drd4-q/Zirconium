@@ -33,6 +33,8 @@ fn fail(step: []const u8, err: anyerror) void {
 }
 
 const model = @import("../fs/partition_plan.zig");
+const ext = @import("../fs/ext4_system.zig");
+var formatter: ext.Writer = undefined;
 const executor = @import("../fs/partition_apply.zig");
 pub fn loaderPath(dedicated: bool) []const u8 {
     return if (dedicated) "/EFI/ZIRCONIUM/BOOTX64.EFI" else "/EFI/BOOT/BOOTX64.EFI";
@@ -43,12 +45,15 @@ pub const Progress = struct {
     verifying: *const fn () void,
 };
 
+pub const Target = union(enum) { existing: model.Key, free: model.Range };
+
 // Contains references into its own buffers. Keep it in stable, static storage.
 pub const Session = struct {
     snapshot: model.Snapshot = undefined,
     plan: model.Plan = undefined,
     menu: [16384]u8 = undefined,
-    files: [7]fat32.EspFile = undefined,
+    root_slot: usize = undefined,
+    files: [4]fat32.EspFile = undefined,
     slot: ?usize = null,
     target_name: [40]u8 = undefined,
     grub: [512]u8 = undefined,
@@ -61,7 +66,7 @@ pub const Session = struct {
         return if (s.slot != null) std.mem.sliceTo(&s.target_name, 0) else s.name();
     }
     fn payloads(s: *const Session) []const fat32.EspFile {
-        return s.files[0..if (s.slot != null) @as(usize, 7) else 6];
+        return s.files[0..if (s.slot != null) @as(usize, 4) else 3];
     }
     pub fn name(s: *const Session) []const u8 {
         return std.mem.sliceTo(&s.device, 0);
@@ -69,14 +74,14 @@ pub const Session = struct {
     pub fn prepare(s: *Session, d: *blockdev.BlockDevice) !void {
         return s.prepareTarget(d, null);
     }
-    pub noinline fn prepareTarget(s: *Session, d: *blockdev.BlockDevice, selection: ?model.Key) !void {
+    pub noinline fn prepareTarget(s: *Session, d: *blockdev.BlockDevice, target_spec: ?Target) !void {
         s.slot = null;
         s.ready = false;
         s.report = .{};
         s.step = "disk check";
         if (!@import("../kernel/multiboot2.zig").uefi) return error.UefiRequired;
         s.device = d.name;
-        var sectors: u64 = if (selection == null) try partition.plannedEspSectors(d) else 0;
+        var sectors: u64 = if (target_spec == null) try partition.plannedEspSectors(d) else 0;
         const target = s.name();
         if (!std.mem.startsWith(u8, target, "virtio-blk") and !std.mem.startsWith(u8, target, "ahci") and !std.mem.startsWith(u8, target, "nvme") and !std.mem.startsWith(u8, target, "usb-disk")) return error.UnsupportedDisk;
         try executor.inspect(d, &s.snapshot);
@@ -85,8 +90,12 @@ pub const Session = struct {
         std.mem.writeInt(u64, seed[0..8], @import("../arch/tsc.zig").read(), .little);
         std.mem.writeInt(u64, seed[8..16], d.registration, .little);
         s.plan.init(&s.snapshot, seed);
+        const selection: ?model.Key = if (target_spec) |spec| switch (spec) {
+            .existing => |k| k,
+            .free => |range| .{ .guid = s.plan.nextGuid(), .range = range },
+        } else null;
         if (selection) |key| {
-            try s.plan.push(.{ .dedicated_esp = key });
+            if (target_spec.? == .free) try s.plan.push(.{ .free_esp = key }) else try s.plan.push(.{ .dedicated_esp = key });
             s.slot = try s.plan.preview.find(key);
             sectors = key.range.last - key.range.first + 1;
             @memset(&s.target_name, 0);
@@ -96,14 +105,23 @@ pub const Session = struct {
             const first = model.esp_start_lba;
             try s.plan.push(.{ .install_esp = .{ .guid = s.plan.nextGuid(), .range = .{ .first = first, .last = first + sectors - 1 } } });
         }
+        const root_guid = s.plan.nextGuid();
+        try s.plan.push(.{ .system_root = root_guid });
+        for (&s.plan.preview.parts, 0..) |slot, i| {
+            const part = slot orelse continue;
+            if (std.mem.eql(u8, &part.key.guid, &root_guid)) {
+                s.root_slot = i;
+                _ = try ext.geometry(part.key.range.last - part.key.range.first + 1);
+                break;
+            }
+        } else return error.NoRoot;
+        const boot_range = s.plan.preview.parts[s.slot orelse 0].?.key.range;
+        sectors = boot_range.last - boot_range.first + 1;
         s.step = "limine.conf";
         const source = try payload("limine.conf");
         if (std.mem.indexOf(u8, source, "path: boot():/boot/kernel.bin") == null) return error.InvalidMenu;
         const guid = std.fmt.bytesToHex(if (selection) |key| key.guid else s.plan.preview.disk, .lower);
-        const config = if (selection != null or fat32.bootSystemId() != null)
-            try @import("update.zig").menu(&s.menu, guid, 'A', false, selection != null)
-        else
-            std.fmt.bufPrint(&s.menu, fat32.id_prefix ++ "{s} A\n{s}", .{ guid, source }) catch return error.TooLarge;
+        const config = try @import("update.zig").menu(&s.menu, guid, 'A', false, selection != null, std.fmt.bytesToHex(root_guid, .lower));
         s.step = "BOOTX64.EFI";
         const loader = try payload("BOOTX64.EFI");
         s.step = "kernel.bin";
@@ -111,9 +129,6 @@ pub const Session = struct {
             .{ .path = loaderPath(selection != null), .bytes = loader },
             .{ .path = "/limine.conf", .bytes = config },
             .{ .path = "/boot/kernel.bin", .bytes = try payload("kernel.bin") },
-            .{ .path = "/bin/user_test", .bytes = &@import("user_test_bin").data },
-            .{ .path = "/etc/zirconium.conf", .bytes = "first-boot\n" },
-            .{ .path = "/etc/os-release", .bytes = "NAME=Zirconium\nPRETTY_NAME=\"Zirconium OS\"\nID=zirconium\n" },
             undefined,
         };
         if (selection) |key| {
@@ -121,7 +136,7 @@ pub const Session = struct {
             // our own volume for GRUB users who opt in to importing it.
             const serial: u32 = @truncate(sectors ^ key.range.first ^ 0x5a495243);
             const grub = try std.fmt.bufPrint(&s.grub, "menuentry 'Zirconium' {{\n    insmod part_gpt\n    insmod fat\n    search --no-floppy --fs-uuid --set=root {X:0>4}-{X:0>4}\n    chainloader /EFI/ZIRCONIUM/BOOTX64.EFI\n}}\n", .{ serial >> 16, serial & 0xffff });
-            s.files[6] = .{ .path = "/EFI/ZIRCONIUM/grub.cfg", .bytes = grub };
+            s.files[3] = .{ .path = "/EFI/ZIRCONIUM/grub.cfg", .bytes = grub };
         }
         s.step = "FAT32 capacity";
         try fat32.checkEspSpace(sectors, s.payloads());
@@ -143,7 +158,29 @@ pub const Session = struct {
         };
         const range = s.plan.preview.parts[s.slot orelse 0].?.key.range;
         var esp = try partition.view(d, range.first, range.last - range.first + 1);
+        const root_key = s.plan.preview.parts[s.root_slot].?.key;
+        var system = try partition.view(d, root_key.range.first, root_key.range.last - root_key.range.first + 1);
+        s.step = "ext4 format";
+        try formatter.init(&system.block_dev, root_key.guid);
+        try formatter.format();
         progress.copying();
+        s.step = "ext4 system files";
+        const bin = try formatter.create(2, "bin", true);
+        _ = try formatter.create(2, "home", true);
+        const etc = try formatter.create(2, "etc", true);
+        const seeds = [_]struct { parent: usize, name: []const u8, data: []const u8 }{
+            .{ .parent = bin, .name = "user_test", .data = &@import("user_test_bin").data },
+            .{ .parent = etc, .name = "zirconium.conf", .data = "first-boot\n" },
+            .{ .parent = etc, .name = "os-release", .data = "NAME=Zirconium\nPRETTY_NAME=\"Zirconium OS\"\nID=zirconium\n" },
+        };
+        var ids: [seeds.len]usize = undefined;
+        for (seeds, 0..) |seed, i| {
+            ids[i] = try formatter.create(seed.parent, seed.name, false);
+            if (try formatter.writeAt(ids[i], 0, seed.data) != seed.data.len) return error.ShortWrite;
+        }
+        try formatter.finish();
+        try formatter.check();
+        for (seeds, 0..) |seed, i| try formatter.verify(ids[i], seed.data);
         fat32.populateEsp(&esp.block_dev, s.payloads(), &s.step, progress.verifying) catch |err| {
             if (d.timed_out) return error.Timeout;
             return err;
@@ -153,7 +190,7 @@ pub const Session = struct {
 
 var cli: Session = .{};
 fn formatting() void {
-    vga.write("install: formatting FAT32\n");
+    vga.write("install: formatting EFI FAT32 and system ext4\n");
 }
 fn copying() void {
     vga.write("install: copying and verifying files\n");
@@ -174,7 +211,7 @@ pub fn run(args: []const u8, confirm: *const fn () bool) void {
     vga.write(name);
     vga.write(" (");
     vga.writeDec(cli.snapshot.sectors * dev.sector_size);
-    vga.write(" bytes) and install Zirconium (GPT, FAT32, UEFI). Type yes: ");
+    vga.write(" bytes) and install Zirconium (GPT, FAT32 EFI + ext4 system, UEFI). Type yes: ");
     if (!confirm()) return vga.write("install: cancelled\n");
     vga.write("install: writing GPT\n");
     cli.execute(.{ .formatting = formatting, .copying = copying, .verifying = verifying }) catch |err| {

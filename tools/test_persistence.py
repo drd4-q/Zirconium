@@ -11,7 +11,7 @@ import tempfile
 
 from test_disk_safety import Guest, drive, transport
 from test_fat32_log import read_fat32_path
-from test_install import ROOT, SIZE, firmware, first_boot, modules
+from test_install import check_root, ROOT, SIZE, firmware, first_boot, modules
 
 
 def test(args, directory):
@@ -41,9 +41,10 @@ def test(args, directory):
         assert b"saved" in guest.command("settings autostart set STARTED=ready")
         assert b"saved" in guest.command("settings network dhcp")
         guest.poweroff()
-    assert read_fat32_path(image, "home/note.txt") == b"persistent-home"
-    assert read_fat32_path(image, "bin/demo.txt") == b"persistent-bin"
-    print("[OK] wizard, FAT32 home and bin, invalid settings and kernel refused")
+    root = check_root(image, directory)
+    for path, content in (("home/note.txt", b"persistent-home"), ("bin/demo.txt", b"persistent-bin")):
+        assert subprocess.check_output(["debugfs", "-R", "cat /" + path, root]) == content
+    print("[OK] wizard, ext4 home and bin, invalid settings and kernel refused")
 
     def check(guest, expected):
         log = guest.ready()
@@ -111,6 +112,7 @@ def test(args, directory):
         menu = guest.command("cat /mnt/disk/limine.conf")
         assert b"/Zirconium previous kernel\nprotocol: multiboot2\npath: boot():/boot/kernel2.bin" in menu.replace(b"\r", b""), menu
         guest.poweroff()
+    check_root(image, directory)
     print("[OK] ISO update, disk-only boot, previous menu entry, file update and reboot")
 
 
